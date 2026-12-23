@@ -1,0 +1,25 @@
+name: macOS verification
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  basic:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check toolchain and third-party notices
+        run: |
+          test "$(uname -m)" = arm64
+          xcrun swiftc --version
+          xcrun --sdk macosx --show-sdk-version
+          (cd ThirdParty && shasum -a 256 -c SHA256SUMS)
+      - name: Run offline regression tests
+        run: sh tests/verify.sh
+      - name: Build and verify the basic application
+        run: |
+          APP="$(sh src/build.sh --basic)"
+          codesign --verify --deep --strict "$APP"
+          "$APP/Contents/MacOS/QuickVoice" --version

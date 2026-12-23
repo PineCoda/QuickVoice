@@ -1,0 +1,243 @@
+"""Run the production correction state machine, sampling cadence, persistence and lookup.
+The only field is a scripted in-memory string; AX, pasteboard, defaults and home are isolated.
+"""
+from pathlib import Path
+import subprocess, tempfile
+src=Path(__file__).resolve().parent.parent/'src'
+from fixtures import module
+vocab=module("CommunityDirectory") + "\n" + module("Vocabulary")
+s=(src/'Study.swift').read_text()
+s=s.replace('import Foundation','''import Foundation
+import Synchronization
+struct Input: Sendable {
+    var value = ""
+    var location = 0
+    var length = 0
+    var focused = true
+    var generation = 17
+    var allowed = true
+    var missing = 0
+    var checks = 0
+    var displaced = false
+}
+let fixture = Mutex(Input())
+@MainActor enum PasteHelper { static var restoredGeneration: Int? }
+''')
+# Keep the learning fixture isolated from live window notifications and AX calls.
+s=s[:s.index("private final class WindowWatch")]+"private struct WindowWatch {}\n"+s[s.index("private actor InsertedRange"):]
+s=s[:s.index('    private func attr(')]+'''    var retryable = false
+    func permitsUnconfirmed() -> Bool { false }
+    func arm() -> Bool {
+        let f = fixture.withLock { state in
+            state.checks += 1
+            return state
+        }
+        if f.displaced { displaced = true; retryable = false; return false }
+        retryable = f.checks <= f.missing
+        if retryable { return false }
+        guard f.focused, f.allowed else { return false }
+        field = AXUIElementCreateApplication(getpid()) // identity only, no AX query
+        count = f.value.utf16.count
+        selection = CFRange(location:f.location,length:f.length)
+        return true
+    }
+    private func attr(_ e: AXUIElement, _ key: String) -> Any? {
+        precondition(key == "AXNumberOfCharacters")
+        return fixture.withLock { $0.value.utf16.count }
+    }
+    private func caret(_ e: AXUIElement) -> CFRange? {
+        fixture.withLock { CFRange(location:$0.location,length:$0.length) }
+    }
+    func insertionObserved(_ units: Int) -> Bool { false }
+    private func matches() -> Bool { fixture.withLock { $0.focused && $0.allowed } }
+    func stillFocused() -> Bool {
+        let f = fixture.withLock { $0 }
+        return matches() && f.location == selection.location && f.length == selection.length && f.value.utf16.count == count
+    }
+    private func text(_ e: AXUIElement, range: CFRange) -> String? {
+        fixture.withLock {
+            let str = $0.value as NSString
+            guard range.location >= 0 && range.location + range.length <= str.length else { return nil }
+            return str.substring(with:NSRange(location:range.location,length:range.length))
+        }
+    }
+'''+s[s.index('    enum Sample:'):]
+s=s.replace('NSPasteboard.general.changeCount','generationOfFixture()').replace('UserDefaults.standard.bool(forKey: "QVStudyEnabled")','true')
+s+='''
+func generationOfFixture() -> Int { fixture.withLock { $0.generation } }
+'''+vocab+r'''
+@main struct Check {
+    static func nap(_ ms:Int) async { try? await Task.sleep(for:.milliseconds(ms)) }
+    @MainActor static func main() async throws {
+        let monitor = CorrectionMonitor()
+        fixture.withLock { $0 = Input() }
+        monitor.arm(pid:999999, recovery:FocusRecovery(policy:.terminal, valid:{true}, prepare:{}))
+        let terminalReady = await monitor.stillFocused()
+        precondition(terminalReady && monitor.enabled)
+        let response = monitor.deliveryCheck(units:2)
+        monitor.pasted("测试", restore:false)
+        precondition(response != nil && monitor.deliveryCheck(units:2) == nil)
+        print("PASS terminal permits metadata response but never starts learning")
+        var pin = InitialSelection()
+        let start = CFRange(location:1,length:0)
+        precondition(pin.observe(start,nil) == .missing)
+        precondition(pin.observe(nil,3) == .missing)
+        precondition(pin.observe(start,3) == .ready)
+        precondition(pin.observe(CFRange(location:2,length:0),3) == .changed)
+        precondition(pin.observe(CFRange(location:1,length:1),3) == .changed)
+        precondition(pin.observe(start,4) == .changed)
+        precondition(pin.observe(start,3) == .ready)
+        print("PASS only complete snapshots pin caret, selection and length")
+        var malformed = InitialSelection()
+        precondition(malformed.observe(CFRange(location:-1,length:0),0) == .changed)
+        precondition(malformed.observe(CFRange(location:1,length:1),1) == .changed)
+        precondition(malformed.observe(nil,-1) == .changed)
+        var valid = true
+        var prepared = 0
+        let recovery = FocusRecovery(valid: { valid }, prepare: { prepared += 1 })
+        func delayed(_ n: Int) {
+            fixture.withLock { $0 = Input(missing:n) }
+            monitor.arm(pid:999999, recovery:recovery)
+        }
+        fixture.withLock { $0 = Input() }
+        monitor.arm(pid:999999, recovery:FocusRecovery(initialValid:{ false }, valid:{ true }, prepare:{ fatalError() }))
+        let replaced = await monitor.stillFocused()
+        precondition(!replaced && monitor.changedTarget && monitor.uncertainTarget)
+        print("PASS changed context before first snapshot and invalid selections rejected")
+        delayed(2)
+        await nap(160)
+        let resolved = await monitor.stillFocused()
+        precondition(resolved && !monitor.uncertainTarget && prepared == 1 && fixture.withLock { $0.checks == 3 })
+        delayed(10)
+        await nap(35)
+        let notReady = await monitor.stillFocused()
+        precondition(!notReady && monitor.uncertainTarget)
+        valid = false
+        await nap(120)
+        let refused = await monitor.stillFocused()
+        precondition(!refused && monitor.uncertainTarget && fixture.withLock { $0.checks < 5 })
+        valid = true
+        delayed(10)
+        await nap(35)
+        delayed(0)
+        await nap(125)
+        let fresh = await monitor.stillFocused()
+        precondition(fresh && !monitor.uncertainTarget && fixture.withLock { $0.checks == 1 })
+        delayed(10)
+        await nap(370)
+        let expired = await monitor.stillFocused()
+        precondition(!expired && fixture.withLock { $0.checks == 5 })
+        monitor.stop()
+        print("PASS delayed field, no waiting at submission, interruption, superseded recovery and bounded retry")
+        fixture.withLock { $0 = Input(missing:6) }
+        let cold = FocusRecovery(extended:true,valid:{valid},prepare:{})
+        monitor.arm(pid:999999,recovery:cold)
+        await nap(330)
+        let early = await monitor.stillFocused()
+        precondition(!early && monitor.uncertainTarget)
+        await nap(800)
+        let late = await monitor.stillFocused()
+        precondition(late && monitor.neededRetry && !monitor.uncertainTarget && fixture.withLock{$0.checks==7})
+        fixture.withLock { $0 = Input(missing:8) }
+        monitor.arm(pid:999999,recovery:cold)
+        await nap(330)
+        valid = false
+        await nap(200)
+        let cancelled = await monitor.stillFocused()
+        precondition(!cancelled && monitor.uncertainTarget)
+        monitor.stop()
+        valid = true
+        fixture.withLock { $0 = Input(focused:false) }
+        monitor.arm(pid:999999,recovery:cold)
+        await nap(100)
+        fixture.withLock { $0.focused=true }
+        let lateTarget = await monitor.stillFocused()
+        precondition(!lateTarget && monitor.uncertainTarget && !monitor.neededRetry)
+        monitor.stop()
+        fixture.withLock { $0 = Input(missing:8) }
+        monitor.arm(pid:999999,recovery:cold)
+        await nap(80)
+        fixture.withLock { $0.displaced = true }
+        await nap(210)
+        let movedDuringRetry = await monitor.stillFocused()
+        precondition(!movedDuringRetry && monitor.changedTarget && monitor.uncertainTarget)
+        monitor.stop()
+        print("PASS unanchored target rejected and focus switch classified during retry")
+        print("PASS bounded cold editor recovery during capture only and cancellation")
+        var events = [PersonalLexicon.Event]()
+        monitor.onChange = { events.append($0) }
+        let pair = TermEdit(source:"蓝皮",target:"蓝瓶")
+        let base = "🍎"
+        let old = "请换成蓝皮"
+        let changed = "请换成蓝瓶"
+        let loc = base.utf16.count
+        let end = loc + old.utf16.count
+        func set(_ text:String,_ at:Int,_ length:Int=0) {
+            fixture.withLock { $0.value = text; $0.location = at; $0.length = length }
+        }
+        func prepare(_ key:String) async {
+            monitor.stop()
+            fixture.withLock { $0 = Input(value:base,location:loc,allowed:key != "secure") }
+            monitor.enabled = key != "disabled"
+            monitor.arm(pid:999999)
+            let focus = await monitor.stillFocused()
+            precondition(focus == (key != "secure"))
+            if key == "movedBefore" {
+                set(base,0)
+                let moved = await monitor.stillFocused()
+                precondition(!moved)
+                monitor.stop()
+                return
+            }
+            set(base + (key == "notOurText" ? changed : old),end)
+            monitor.pasted(old,restore:key == "restore")
+            await nap(135)
+            if key == "restore" {
+                PasteHelper.restoredGeneration = 18
+                fixture.withLock { $0.generation = 18 }
+            }
+            if key == "append" { set(base+old+"吧",end+1); return }
+            if key == "leave" { fixture.withLock { $0.focused = false } }
+            if key == "clipboard" { fixture.withLock { $0.generation = 19 } }
+            if key == "cut" { set(base+String(old.dropLast(2)),end-2); return }
+            if key == "outside" { set(base+old,0); return }
+            set(base+old,end-2,2)
+            await nap(220)
+            set(base+changed,end)
+            if key == "undo" { await nap(480); set(base+old,end) }
+            if key == "next" { await nap(420); monitor.arm(pid:999998) }
+            if key == "off" { await nap(420); monitor.enabled = false; monitor.stop() }
+        }
+        for key in ["movedBefore","disabled","secure","notOurText","append","leave","clipboard","cut","outside","undo","next","off"] {
+            await prepare(key)
+            await nap(1760)
+            precondition(events.isEmpty, "Unexpected learning during \(key)")
+        }
+        for key in ["normal","restore","normal"] {
+            await prepare(key)
+            await nap(1890)
+            monitor.stop()
+        }
+        precondition(events == [.counted,.counted,.promoted], "3 distinct edits not promoted")
+        precondition(PersonalLexicon.shared.reload())
+        precondition(PersonalLexicon.shared.active == [pair])
+        precondition(VocabStore.load().applyDirectReplacements(old) == changed)
+        precondition(VocabStore.load().localHints(learned: [pair]).contains(pair.target))
+        precondition(PersonalLexicon.shared.remove(pair))
+        precondition(VocabStore.load().applyDirectReplacements(old) == old)
+        try "蓝皮 => 手动".write(to:VocabStore.vocabURL,atomically:true,encoding:.utf8)
+        await prepare("normal")
+        await nap(1850)
+        monitor.stop()
+        precondition(events.count == 3 && VocabStore.load().applyDirectReplacements(old) == "请换成手动")
+        print("PASS synthetic focus, selection, clipboard restore, 3 sessions, promotion, persisted lookup, removal, manual priority and 12 negative scenarios")
+    }
+}
+'''
+assert 'AXUIElementCopy' not in s and 'NSPasteboard' not in s and 'UserDefaults' not in s
+with tempfile.TemporaryDirectory() as folder:
+    p=Path(folder)
+    for name,sample in [('StudyFixture.swift',s),('Product.swift',(src/'Product.swift').read_text()),('Correction.swift',(src/'Correction.swift').read_text())]:
+        (p/name).write_text(sample.replace('FileManager.default.homeDirectoryForCurrentUser','URL(fileURLWithPath:FileManager.default.currentDirectoryPath)'))
+    subprocess.run(['swiftc','-swift-version','6','-warnings-as-errors','StudyFixture.swift','Correction.swift','Product.swift','-o','fixture'],cwd=p,check=True)
+    subprocess.run(['./fixture'],cwd=p,check=True,timeout=55)
