@@ -19,6 +19,8 @@ struct Input: Sendable {
     var missing = 0
     var checks = 0
     var displaced = false
+    var anchored = false
+    var selectionSeen = false
 }
 let fixture = Mutex(Input())
 @MainActor enum PasteHelper { static var restoredGeneration: Int? }
@@ -63,12 +65,53 @@ s=s[:s.index('    private func attr(')]+'''    var retryable = false
     }
 '''+s[s.index('    enum Sample:'):]
 s=s.replace('NSPasteboard.general.changeCount','generationOfFixture()').replace('UserDefaults.standard.bool(forKey: "QVStudyEnabled")','true')
+# At a chosen retry boundary hold the actor until the test has actually
+# interrupted or replaced the target. Preserve production sleeps and guards.
+delay = 'try? await Task.sleep(for: .milliseconds(delay))'
+assert s.count(delay) == 1
+s=s.replace(delay, delay + '\n                await RetryBarrier.pauseIfRequested(delay)')
+for marker, flag in [('anchor = a\n            return .verified','anchored'),
+                     ('if pos.length > 0 { return .verified }','selectionSeen')]:
+    assert s.count(marker) == 1
+    s=s.replace(marker,marker.replace('return .verified','fixture.withLock { $0.'+flag+' = true }; return .verified'))
 s+='''
+@MainActor func waitForEvent(_ name: String, _ ready: () -> Bool) async {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+    while !ready() {
+        precondition(ContinuousClock.now < deadline, "Missing fixture event: " + name)
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+}
+@MainActor enum RetryBarrier {
+    static var target: Int?
+    static var blocked: CheckedContinuation<Void, Never>?
+    static func pauseIfRequested(_ delay: Int) async {
+        guard target == delay, !Task.isCancelled else { return }
+        target = nil
+        await withCheckedContinuation { blocked = $0 }
+    }
+    static func wait() async {
+        await waitForEvent("retry " + String(describing: target)) { blocked != nil }
+    }
+    static func release() {
+        let pending = blocked
+        blocked = nil
+        pending!.resume()
+    }
+}
 func generationOfFixture() -> Int { fixture.withLock { $0.generation } }
 '''+vocab+r'''
 // Only the fixture can join the original task. Submission must still return
 // immediately during recovery, so keep the mid-retry checks below separate.
 extension CorrectionMonitor {
+    var pendingFocus: Task<Bool, Never> { primed! }
+    func finishObservation() async {
+        guard let task else { preconditionFailure("Missing learning task") }
+        await task.value
+    }
+    func awaitSample(_ flag: KeyPath<Input, Bool>) async {
+        await waitForEvent(String(describing: flag)) { fixture.withLock { $0[keyPath:flag] } }
+    }
     func finishRecovery(_ expected: Bool, checks: Int, line: UInt = #line) async {
         guard let primed else { preconditionFailure("Missing focus task", line: line) }
         let ready = await primed.value
@@ -121,19 +164,26 @@ extension CorrectionMonitor {
         await monitor.finishRecovery(true, checks:3)
         let resolved = await monitor.stillFocused()
         precondition(resolved && !monitor.uncertainTarget && prepared == 1 && fixture.withLock { $0.checks == 3 })
+        RetryBarrier.target = 40
         delayed(10)
-        await nap(35)
+        await RetryBarrier.wait()
         let notReady = await monitor.stillFocused()
         precondition(!notReady && monitor.uncertainTarget)
         valid = false
-        await nap(120)
+        RetryBarrier.release()
+        await monitor.finishRecovery(false, checks:2)
         let refused = await monitor.stillFocused()
         precondition(!refused && monitor.uncertainTarget && fixture.withLock { $0.checks < 5 })
         valid = true
+        RetryBarrier.target = 40
         delayed(10)
-        await nap(35)
+        await RetryBarrier.wait()
+        let oldFocus = monitor.pendingFocus
         delayed(0)
-        await nap(125)
+        RetryBarrier.release()
+        let stale = await oldFocus.value
+        precondition(!stale)
+        await monitor.finishRecovery(true, checks:1)
         let fresh = await monitor.stillFocused()
         precondition(fresh && !monitor.uncertainTarget && fixture.withLock { $0.checks == 1 })
         delayed(10)
@@ -145,18 +195,22 @@ extension CorrectionMonitor {
         fixture.withLock { $0 = Input(missing:6) }
         let cold = FocusRecovery(extended:true,valid:{valid},prepare:{})
         precondition(cold.delays == [20, 40, 80, 100, 160, 250, 300, 350, 400, 400, 400, 350])
+        RetryBarrier.target = 160
         monitor.arm(pid:999999,recovery:cold)
-        await nap(330)
+        await RetryBarrier.wait()
         let early = await monitor.stillFocused()
         precondition(!early && monitor.uncertainTarget)
+        RetryBarrier.release()
         await monitor.finishRecovery(true, checks:7)
         let late = await monitor.stillFocused()
         precondition(late && monitor.neededRetry && !monitor.uncertainTarget && fixture.withLock{$0.checks==7})
         fixture.withLock { $0 = Input(missing:8) }
+        RetryBarrier.target = 160
         monitor.arm(pid:999999,recovery:cold)
-        await nap(330)
+        await RetryBarrier.wait()
         valid = false
-        await nap(200)
+        RetryBarrier.release()
+        await monitor.finishRecovery(false, checks:5)
         let cancelled = await monitor.stillFocused()
         precondition(!cancelled && monitor.uncertainTarget)
         monitor.stop()
@@ -169,10 +223,12 @@ extension CorrectionMonitor {
         precondition(!lateTarget && monitor.uncertainTarget && !monitor.neededRetry)
         monitor.stop()
         fixture.withLock { $0 = Input(missing:8) }
+        RetryBarrier.target = 80
         monitor.arm(pid:999999,recovery:cold)
-        await nap(80)
+        await RetryBarrier.wait()
         fixture.withLock { $0.displaced = true }
-        await nap(210)
+        RetryBarrier.release()
+        await monitor.finishRecovery(false, checks:4)
         let movedDuringRetry = await monitor.stillFocused()
         precondition(!movedDuringRetry && monitor.changedTarget && monitor.uncertainTarget)
         monitor.stop()
@@ -205,7 +261,8 @@ extension CorrectionMonitor {
             }
             set(base + (key == "notOurText" ? changed : old),end)
             monitor.pasted(old,restore:key == "restore")
-            await nap(135)
+            let observes = !["disabled","secure","notOurText"].contains(key)
+            if observes { await monitor.awaitSample(\.anchored) }
             if key == "restore" {
                 PasteHelper.restoredGeneration = 18
                 fixture.withLock { $0.generation = 18 }
@@ -216,7 +273,9 @@ extension CorrectionMonitor {
             if key == "cut" { set(base+String(old.dropLast(2)),end-2); return }
             if key == "outside" { set(base+old,0); return }
             set(base+old,end-2,2)
-            await nap(220)
+            if observes && key != "clipboard" && key != "leave" {
+                await monitor.awaitSample(\.selectionSeen)
+            }
             set(base+changed,end)
             if key == "undo" { await nap(480); set(base+old,end) }
             if key == "next" { await nap(420); monitor.arm(pid:999998) }
@@ -229,7 +288,7 @@ extension CorrectionMonitor {
         }
         for key in ["normal","restore","normal"] {
             await prepare(key)
-            await nap(1890)
+            await monitor.finishObservation()
             monitor.stop()
         }
         precondition(events == [.counted,.counted,.promoted], "3 distinct edits not promoted")
@@ -241,7 +300,7 @@ extension CorrectionMonitor {
         precondition(VocabStore.load().applyDirectReplacements(old) == old)
         try "蓝皮 => 手动".write(to:VocabStore.vocabURL,atomically:true,encoding:.utf8)
         await prepare("normal")
-        await nap(1850)
+        await monitor.finishObservation()
         monitor.stop()
         precondition(events.count == 3 && VocabStore.load().applyDirectReplacements(old) == "请换成手动")
         print("PASS synthetic focus, selection, clipboard restore, 3 sessions, promotion, persisted lookup, removal, manual priority and 12 negative scenarios")
