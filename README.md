@@ -8,9 +8,11 @@
 
 ## 安装
 
-**[下载轻量版 DMG](https://github.com/PineCoda/QuickVoice/releases/download/v2.5.21-rc.2/QuickVoice-2.5.21-b59-Lite.dmg)** · [上一版内置运行库的 DMG](https://github.com/PineCoda/QuickVoice/releases/tag/v2.5.21-rc.1)
+**[下载 QuickVoice 轻量版（DMG，919 KB）](https://github.com/PineCoda/QuickVoice/releases/download/v2.5.21-rc.2/QuickVoice-2.5.21-b59-Lite.dmg)**
 
-只需下载 DMG，无需手动下载运行库压缩包。升级请先退出旧版并备份应用。拿到安装盘后，打开 DMG，把 QuickVoice 拖到旁边的应用程序文件夹，再从「应用程序」中打开。首次向导会检查麦克风、辅助功能和简体中文听写。已有社区版设置的用户升级后直接使用。可从「设置 → 高级 → 排查问题」重开向导。[查看图标、权限和听写说明](Docs/Installation.md)
+首次安装只需下载上面的 DMG。需要 SenseVoice 时，可在应用内一键安装离线增强包。
+
+升级请先退出旧版并备份应用。拿到安装盘后，打开 DMG，把 QuickVoice 拖到旁边的应用程序文件夹，再从「应用程序」中打开。首次向导会检查麦克风、辅助功能和简体中文听写。已有社区版设置的用户升级后直接使用。可从「设置 → 高级 → 排查问题」重开向导。[查看图标、权限和听写说明](Docs/Installation.md)
 
 ## 第一次输入
 
