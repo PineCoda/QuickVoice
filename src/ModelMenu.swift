@@ -76,7 +76,11 @@ extension AppDelegate {
 
     var packSize: String {
         if SenseRuntime.shared.available { return "239 MB" }
-        return SenseModel.shared.available ? "9.4 MB" : "249 MB"
+        #if QV_SIGNED_RUNTIME
+            return SenseModel.shared.available ? "9.2 MB" : "248 MB"
+        #else
+            return SenseModel.shared.available ? "9.4 MB" : "249 MB"
+        #endif
     }
 
     func addModelActions(to menu: NSMenu, busy: Bool) {

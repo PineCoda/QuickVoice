@@ -37,13 +37,15 @@ sh src/Sense/check.sh &&
 
 ## 启用和验证
 
-在「设置 → 常用」选择 Hugging Face 或 ModelScope。首次点击会先下载 GitHub 上的 sherpa-onnx v2.0.4 压缩包（9,360,453 字节），再下载所选模型（239,233,841 字节）。只有两份校验过的库会被安装，来源见[第三方材料](../ThirdParty/README.md)。已有匹配文件自动复用。也可导入已有匹配的 `model.int8.onnx`。导入带模型的应用副本时只取模型文件。应用验证大小和 SHA-256。下载模型和上传录音是两种独立操作。
+在「设置 → 常用」选择 Hugging Face 或 ModelScope。首次点击会先下载 GitHub 上的 sherpa-onnx v2.0.4 运行库（发布版使用同团队签名的 9,169,064 字节压缩包，自编译默认使用上游 9,360,453 字节压缩包），再下载所选模型（239,233,841 字节）。只有两份校验过的库会被安装，来源见[第三方材料](../ThirdParty/README.md)。已有匹配文件自动复用。也可导入已有匹配的 `model.int8.onnx`。导入带模型的应用副本时只取模型文件。应用验证大小和 SHA-256。下载模型和上传录音是两种独立操作。
 
 选「仅本机」，在「高级 → 本机识别用」选择自动、苹果或增强包。自动模式优先使用就绪的增强包，否则使用苹果听写。固定选择增强包但资源不可用时需要补齐资源或改回自动。
 
 ### 制作离线包并测试
 
-将原始 `sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts-lib.tar.bz2` 和 `model.int8.onnx` 放在 QV_SENSE_DIR 下。以下脚本生成一个包含这两个文件的文件夹。在轻量版选择「从文件导入…」并选中整个 .qvsense 文件夹。单独导入模型不下载运行库。再分发前须核实压缩包内所有组件的许可。
+官方轻量版需要匹配的签名运行库。离线准备时将 [QuickVoice-runtime-2.0.4-arm64.tar.bz2](https://github.com/PineCoda/QuickVoice/releases/download/v2.5.21-rc.2/QuickVoice-runtime-2.0.4-arm64.tar.bz2) 和模型放在 QV_SENSE_DIR 中，执行 `QV_SIGNED_RUNTIME=1 sh src/Sense/pack.sh`。旧的自编译包如使用上游临时签名库，需重新打包，可复用原模型。
+
+自编译默认版将原始 `sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts-lib.tar.bz2` 和 `model.int8.onnx` 放在 QV_SENSE_DIR 下。以下脚本生成一个包含这两个文件的文件夹。在轻量版选择「从文件导入…」并选中整个 .qvsense 文件夹。单独导入模型不下载运行库。再分发前须核实压缩包内所有组件的许可。
 
 ```sh
 APP="$(sh src/build.sh --lite)" &&

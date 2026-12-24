@@ -18,10 +18,17 @@ final class SenseModel: Sendable {
             switch self {
             case .huggingFace: SenseModel.source
             case .runtime:
-                URL(
-                    string:
-                        "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts-lib.tar.bz2"
-                )!
+                #if QV_SIGNED_RUNTIME
+                    URL(
+                        string:
+                            "https://github.com/PineCoda/QuickVoice/releases/download/v2.5.21-rc.2/QuickVoice-runtime-2.0.4-arm64.tar.bz2"
+                    )!
+                #else
+                    URL(
+                        string:
+                            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts-lib.tar.bz2"
+                    )!
+                #endif
             case .modelScope:
                 URL(
                     string:

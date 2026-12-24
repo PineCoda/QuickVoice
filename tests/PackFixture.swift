@@ -43,6 +43,12 @@ final class PackHTTP: URLProtocol, @unchecked Sendable {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [PackHTTP.self]
         let runtime = SenseRuntime.shared
+        #if QV_SIGNED_RUNTIME
+            precondition(SenseRuntime.archiveBytes == 9_169_064)
+            precondition(SenseModel.Mirror.runtime.url.lastPathComponent == "QuickVoice-runtime-2.0.4-arm64.tar.bz2")
+        #else
+            precondition(SenseRuntime.archiveBytes == 9_360_453)
+        #endif
         let fm = FileManager.default
         precondition(ModelTransfer.allowed(SenseModel.Mirror.runtime.url, mirror: .runtime))
         precondition(

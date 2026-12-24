@@ -4,12 +4,12 @@
 
 Dictate Mandarin into the active Mac text field with right Option or a compatible Xiaomi Bluetooth voice remote. QuickVoice lives in the menu bar. A fresh profile uses Apple on-device recognition. Network recognition and automatic correction learning are opt-in.
 
-**2.5.21, build 58 · MIT source preview candidate**
+**2.5.21, build 59 · MIT source preview candidate**
 Apple Silicon, macOS 26+. Building from source requires Xcode with Swift 6.2+ and macOS 26+ SDK. The app UI and detailed guides are in Chinese.
 
 ## Install from a disk image
 
-Open the DMG, drag QuickVoice Community to the Applications shortcut and launch it from Applications. First-time setup checks microphone access, Accessibility and Simplified Chinese dictation resources. Existing community profiles skip automatic setup. Reopen the guide from Settings → Advanced. For upgrades, quit and back up the old app before replacing it. The enhanced DMG includes the runtimes. Install the optional SenseVoice model separately in Settings. Distribution builds require Developer ID signing and Apple notarization.
+Open the DMG, drag QuickVoice Community to the Applications shortcut and launch it from Applications. First-time setup checks microphone access, Accessibility and Simplified Chinese dictation resources. Existing community profiles skip automatic setup. Reopen the guide from Settings → Advanced. For upgrades, quit and back up the old app before replacing it. [Download the lightweight DMG](https://github.com/PineCoda/QuickVoice/releases/download/v2.5.21-rc.2/QuickVoice-2.5.21-b59-Lite.dmg). For SenseVoice, choose a model source in Settings. The app installs both signed libraries and the model on demand (about 248 MB total, or 9.2 MB with an existing verified model). No separate archive download is required. Distribution builds require Developer ID signing and Apple notarization.
 
 ## Build the basic app
 

@@ -9,6 +9,7 @@ done
 xcrun swift-format lint --configuration .swift-format --strict --recursive src tests tools
 for suite do
     printf '\nRunning %s\n' "$suite"
-    python3 -B "tests/$suite.py"
+    QV_SIGNED_RUNTIME=0 python3 -B "tests/$suite.py"
 done
+QV_SIGNED_RUNTIME=1 python3 -B tests/pack.py
 printf '\nPASS all %s required suites\n' "$#"

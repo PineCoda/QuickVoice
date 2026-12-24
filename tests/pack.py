@@ -8,7 +8,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for part in ["SenseModel","ModelTransfer","SenseRuntime","SenseWorker"]:
         code+="\n"+module(part).replace("Bundle.main.bundleURL","URL(fileURLWithPath:CommandLine.arguments[1])")
     (root/"Pack.swift").write_text(code)
-    subprocess.run(["swiftc","-swift-version","6","-warnings-as-errors","-parse-as-library","Pack.swift",TESTS/"PackFixture.swift","-o","check"],cwd=root,check=True)
+    flags = ["-D", "QV_SIGNED_RUNTIME"] if os.environ.get("QV_SIGNED_RUNTIME") == "1" else []
+    subprocess.run(["swiftc",*flags,"-swift-version","6","-warnings-as-errors","-parse-as-library","Pack.swift",TESTS/"PackFixture.swift","-o","check"],cwd=root,check=True)
     if "--native" in sys.argv:
         app=Path(os.environ["QV_TEST_APP"]).resolve()
         pack=Path(os.environ["QV_TEST_PACK"]).resolve()

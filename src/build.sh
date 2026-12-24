@@ -36,7 +36,7 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
   <key>CFBundleShortVersionString</key>
   <string>2.5.21</string>
   <key>CFBundleVersion</key>
-  <string>58</string>
+  <string>59</string>
   <key>LSMinimumSystemVersion</key>
   <string>26.0</string>
   <key>LSUIElement</key>
@@ -50,6 +50,7 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
 EOF
 
 set --
+if [ "${QV_SIGNED_RUNTIME:-0}" = 1 ] && [ "$flavor" = lite ]; then set -- -D QV_SIGNED_RUNTIME; fi
 for file in "$DIR"/*.swift; do
     case "$file" in */make_icon.swift) continue;; esac
     set -- "$@" "$file"

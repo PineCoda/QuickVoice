@@ -5,12 +5,28 @@ import Synchronization
 /// The application pins the archive and each executable independently. No downloaded installer runs.
 final class SenseRuntime: Sendable {
     static let archive = "sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts-lib"
-    static let archiveBytes: Int64 = 9_360_453
-    static let archiveHash = "2862e2cbd00c5a94e1a939b48f56b9d15f3a7361535e63deb92937d1928539b5"
-    static let libraries = [
-        ("libonnxruntime.dylib", 28_775_120, "3567d114f7299d559993e536d605a6f46d7bc9d2542004accc80ee9bf5457f0b"),
-        ("libsherpa-onnx-c-api.dylib", 6_306_464, "5c25bff7285fecacdbbb0a6b7be4e9eb3240b9e234adf9f00c34823992f88505"),
-    ]
+    // Keep library validation enabled. The distributed helper requires same-team libraries.
+    #if QV_SIGNED_RUNTIME
+        static let archiveBytes: Int64 = 9_169_064
+        static let archiveHash = "88a46f07e2cb0faa182828232e556e7d997553468f6470a35d656b17b52d4b02"
+        static let libraries = [
+            ("libonnxruntime.dylib", 28_775_248, "02d529fd4446ffdf4d0cdbf92d063fd47694392e4ea5d3ab212038e01b90c0ea"),
+            (
+                "libsherpa-onnx-c-api.dylib", 6_306_608,
+                "ced5a3a3cf1ed2503c9974613fdd5803fc86bd9d78b11e85e468a831fd6cd490"
+            ),
+        ]
+    #else
+        static let archiveBytes: Int64 = 9_360_453
+        static let archiveHash = "2862e2cbd00c5a94e1a939b48f56b9d15f3a7361535e63deb92937d1928539b5"
+        static let libraries = [
+            ("libonnxruntime.dylib", 28_775_120, "3567d114f7299d559993e536d605a6f46d7bc9d2542004accc80ee9bf5457f0b"),
+            (
+                "libsherpa-onnx-c-api.dylib", 6_306_464,
+                "5c25bff7285fecacdbbb0a6b7be4e9eb3240b9e234adf9f00c34823992f88505"
+            ),
+        ]
+    #endif
     static let shared = SenseRuntime(
         base: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
             "Library/Application Support/QuickVoice Community/Runtimes"),
