@@ -66,6 +66,18 @@ s=s.replace('NSPasteboard.general.changeCount','generationOfFixture()').replace(
 s+='''
 func generationOfFixture() -> Int { fixture.withLock { $0.generation } }
 '''+vocab+r'''
+// Only the fixture can join the original task. Submission must still return
+// immediately during recovery, so keep the mid-retry checks below separate.
+extension CorrectionMonitor {
+    func finishRecovery(_ expected: Bool, checks: Int, line: UInt = #line) async {
+        guard let primed else { preconditionFailure("Missing focus task", line: line) }
+        let ready = await primed.value
+        let count = fixture.withLock { $0.checks }
+        precondition(ready == expected && !recovering && count == checks,
+            "ready=\(ready), recovering=\(recovering), checks=\(count), expected=\(expected)/\(checks)", line: line)
+    }
+}
+
 @main struct Check {
     static func nap(_ ms:Int) async { try? await Task.sleep(for:.milliseconds(ms)) }
     @MainActor static func main() async throws {
@@ -104,8 +116,9 @@ func generationOfFixture() -> Int { fixture.withLock { $0.generation } }
         let replaced = await monitor.stillFocused()
         precondition(!replaced && monitor.changedTarget && monitor.uncertainTarget)
         print("PASS changed context before first snapshot and invalid selections rejected")
+        precondition(recovery.delays == [20, 40, 80, 100])
         delayed(2)
-        await nap(160)
+        await monitor.finishRecovery(true, checks:3)
         let resolved = await monitor.stillFocused()
         precondition(resolved && !monitor.uncertainTarget && prepared == 1 && fixture.withLock { $0.checks == 3 })
         delayed(10)
@@ -124,18 +137,19 @@ func generationOfFixture() -> Int { fixture.withLock { $0.generation } }
         let fresh = await monitor.stillFocused()
         precondition(fresh && !monitor.uncertainTarget && fixture.withLock { $0.checks == 1 })
         delayed(10)
-        await nap(370)
+        await monitor.finishRecovery(false, checks:5)
         let expired = await monitor.stillFocused()
         precondition(!expired && fixture.withLock { $0.checks == 5 })
         monitor.stop()
         print("PASS delayed field, no waiting at submission, interruption, superseded recovery and bounded retry")
         fixture.withLock { $0 = Input(missing:6) }
         let cold = FocusRecovery(extended:true,valid:{valid},prepare:{})
+        precondition(cold.delays == [20, 40, 80, 100, 160, 250, 300, 350, 400, 400, 400, 350])
         monitor.arm(pid:999999,recovery:cold)
         await nap(330)
         let early = await monitor.stillFocused()
         precondition(!early && monitor.uncertainTarget)
-        await nap(800)
+        await monitor.finishRecovery(true, checks:7)
         let late = await monitor.stillFocused()
         precondition(late && monitor.neededRetry && !monitor.uncertainTarget && fixture.withLock{$0.checks==7})
         fixture.withLock { $0 = Input(missing:8) }
@@ -149,7 +163,7 @@ func generationOfFixture() -> Int { fixture.withLock { $0.generation } }
         valid = true
         fixture.withLock { $0 = Input(focused:false) }
         monitor.arm(pid:999999,recovery:cold)
-        await nap(100)
+        await monitor.finishRecovery(false, checks:1)
         fixture.withLock { $0.focused=true }
         let lateTarget = await monitor.stillFocused()
         precondition(!lateTarget && monitor.uncertainTarget && !monitor.neededRetry)
