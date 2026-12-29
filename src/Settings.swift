@@ -145,7 +145,7 @@ extension AppDelegate {
         }
         modes.target = self
         modes.action = #selector(pickMode(_:))
-        rows.append(("文字整理", [modes, note("本机仅做轻度清理。联网整理可能额外发送转写文本。")]))
+        rows.append(("文字整理", [modes, note("除原文外，本机会整理口吃、重复和明确改口。联网润色可能额外发送文本。")]))
 
         let mics = NSPopUpButton()
         mics.addItem(withTitle: "跟随系统")

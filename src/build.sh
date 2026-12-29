@@ -34,9 +34,9 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.5.21</string>
+  <string>2.5.22</string>
   <key>CFBundleVersion</key>
-  <string>59</string>
+  <string>61</string>
   <key>LSMinimumSystemVersion</key>
   <string>26.0</string>
   <key>LSUIElement</key>

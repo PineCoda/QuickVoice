@@ -16,9 +16,9 @@ enum InputMode: String, CaseIterable, Codable, Sendable {
     var detail: String {
         switch self {
         case .adaptive: "长句、口吃或改口时整理"
-        case .fast: "识别后直接输入"
+        case .fast: "本机整理，不另发润色请求"
         case .polish: "沿用旧版逐句润色"
-        case .verbatim: "关闭去口水词提示"
+        case .verbatim: "不整理口述，仍应用词库"
         }
     }
     // A signal only requests review. It never deletes words locally.

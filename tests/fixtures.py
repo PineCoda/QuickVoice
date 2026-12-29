@@ -4,7 +4,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parent.parent / "src"
 TESTS = SRC.parent / "tests"
 HOME = "URL(fileURLWithPath: FileManager.default.currentDirectoryPath)"
-REQUEST_FILES = "CommunityDirectory Vocabulary AppConfig ADPCMDecoder RemoteStream VoiceInput Timing Recognition PolishGuard Transcriber"
+REQUEST_FILES = "CommunityDirectory Vocabulary AppConfig ADPCMDecoder RemoteStream VoiceInput Timing Recognition SpeechEdits SpokenCorrection PolishGuard Transcriber"
 UI_FILES = "ModelTransfer SenseRuntime SenseModel ModelMenu RecognitionRoute SenseWorker AudioInput RemoteF5 MiRemoteATVV RecentTranscripts FloatingHUD AppDelegate SetupGuide TurnState AppMenu TurnProcessing MenuBar SessionActions SessionPrivacy DesktopInput OptionTap KeyboardMode Keyboard CloudModel CloudSettings SettingsLayout Settings"
 
 

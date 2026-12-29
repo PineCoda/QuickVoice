@@ -26,7 +26,7 @@ final class Transcriber: Sendable {
             }
             let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             try await events.accept(text)
-            return VocabStore.load().applyDirectReplacements(text)
+            return VocabStore.load().applyDirectReplacements(LocalCleanup.apply(text, mode: config.mode))
         }
         guard config.knownProvider else { throw failure(1, "无法识别联网服务，请检查设置") }
         let key = config.activeApiKey()
@@ -133,7 +133,7 @@ final class Transcriber: Sendable {
         else { throw failure(4, "语音转写未完整返回") }
         let original = try geminiTranscript(parts)
         try await events.accept(original)
-        return vocab.applyDirectReplacements(original)
+        return vocab.applyDirectReplacements(LocalCleanup.apply(original, mode: config.mode))
     }
 
     static func geminiTranscript(_ parts: [[String: Any]]) throws -> String {
@@ -194,10 +194,10 @@ final class Transcriber: Sendable {
         let polish = config.mode.needsPolish(cleaned, url: url)
         let budget = polish ? config.polishBudget(characters: text.count) : nil
         try await events.accept(text, polish: polish && budget != nil)
-        guard polish else { return cleaned }
+        // Preserve routing on the original vocabulary result. Only edit the final output.
         func fallback() -> String {
             let local = LocalCleanup.apply(text, mode: config.mode)
-            return local.isEmpty ? cleaned : vocab.applyDirectReplacements(local)
+            return local == text ? cleaned : vocab.applyDirectReplacements(local)
         }
         guard let budget else { return fallback() }
         try Task.checkCancellation()
@@ -223,7 +223,9 @@ final class Transcriber: Sendable {
             return fallback()
         }
         await events.onPolish(.accepted)
-        return vocab.applyDirectReplacements(polished)
+        // A model may change punctuation. Do not treat removed quotes as a license to edit.
+        let final = SpeechEdits.canEdit(text) ? LocalCleanup.apply(polished, mode: config.mode) : polished
+        return vocab.applyDirectReplacements(final)
     }
 
     // Match only the exact tag name. Depth prevents a nested closing tag

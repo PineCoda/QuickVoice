@@ -119,7 +119,7 @@ enum PolishGuard {
             reference.removeFirst(2)
         }
         if candidate != output && words(output) != words(original) { return false }
-        let source = words(LocalCleanup.apply(reference, mode: .adaptive))
+        let source = words(LocalCleanup.comparison(reference))
         let result = words(candidate)
         guard !source.isEmpty, !result.isEmpty else { return false }
         let ratio = Double(result.count) / Double(source.count)
@@ -140,6 +140,12 @@ enum LocalCleanup {
         pattern: #"(?:^|(?<=[\s，,。！？、；]))([我你他她它这那])\1+(?=[\p{Han}A-Za-z])"#)
     static func apply(_ text: String, mode: InputMode) -> String {
         guard mode != .verbatim else { return text }
+        return SpeechEdits.clean(text)
+    }
+
+    // The model must still pass the original, narrower comparison. A valid local
+    // restart is not permission for the model to drop arbitrary text.
+    fileprivate static func comparison(_ text: String) -> String {
         var result = text
         for (rule, replacement) in [(fillers, ""), (stutter, "$1")] {
             result = rule.stringByReplacingMatches(

@@ -10,6 +10,7 @@ func exercise() async throws {
         .write(
             to: VocabStore.vocabURL, atomically: true, encoding: .utf8)
     try await checkCleanup()
+    try await checkSpoken()
     let silence = [Int16](repeating: 0, count: 16000)
     let speech = (0..<32000).map { Int16($0 % 2 == 0 ? 6400 : -6400) }
     let short = silence + speech + silence
@@ -100,7 +101,7 @@ func exercise() async throws {
     check(ms(t) >= 1150 && ms(t) < 1900)
     cfg.mode = .fast
     reset { $0.asr = "呃，甲词发给我" }
-    check(try await run(cfg, short) == "呃，乙词发给我" && snapshot().paths == ["asr"] && snapshot().prompt)
+    check(try await run(cfg, short) == "乙词发给我" && snapshot().paths == ["asr"] && snapshot().prompt)
     cfg.mode = .verbatim
     reset { $0.asr = "呃，甲词发给我" }
     check(try await run(cfg, short) == "呃，乙词发给我" && snapshot().paths == ["asr"] && !snapshot().prompt)

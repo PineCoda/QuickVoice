@@ -114,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let loaded = AppConfig.load()
         config = loaded.config
         applyPreferences()
+        Task.detached(priority: .utility) { SpeechEdits.warmUp() }
         // Prime the executable integrity cache away from the first recognition request.
         verifyPendingModel()
         if SenseWorker.ready {

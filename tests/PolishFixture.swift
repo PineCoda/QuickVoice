@@ -124,7 +124,8 @@ func checkCleanup() async throws {
         $0.polish = "周四。"
         $0.polishDelay = 950
     }
-    check(try await run(config, audio) == "周三，不对，周四")
+    // The slow chat answer ends in a period. Only local cleanup returns the corrected word alone.
+    check(try await run(config, audio) == "周四" && snapshot().paths == ["asr", "chat"])
     check(config.polishBudget(characters: 100)?.milliseconds == 350)
     check(config.polishBudget(characters: 600)!.milliseconds > 350)
     check(config.polishBudget(characters: 1984)?.tokens == 4096)

@@ -78,6 +78,20 @@ extension ADPCMDecoder {
             t.verify([target], [])
         }
         reset()
+        for engine in [Engine.apple, .sense, .cloud] {
+            for mode in InputMode.allCases {
+                reset()
+                let trial = Trial()
+                var cfg = config
+                cfg.mode = mode
+                let raw = "明天下午三点。不对，四点发给小王。"
+                let route = trial.route(engine, offline: engine == .cloud) { _, _ in raw }
+                let result = try await route.transcribe(input, config: cfg, events: trial.events)
+                check(result == (mode == .verbatim ? raw : "明天下午四点发给小王。"))
+                trial.verify([engine == .cloud ? .apple : engine], [])
+            }
+        }
+        print("PASS spoken edit in Apple, Sense and offline fallback, unchanged verbatim, zero uploads")
         let damaged = Trial()
         var fallback = damaged.route(.sense) { engine, _ in
             if engine == .sense { throw LocalFailure.missing }

@@ -4,12 +4,20 @@
 
 Dictate Mandarin into the active Mac text field with right Option or a compatible Xiaomi Bluetooth voice remote. QuickVoice lives in the menu bar. A fresh profile uses Apple on-device recognition. Network recognition and automatic correction learning are opt-in.
 
-**2.5.21, build 59 · MIT source preview candidate**
+**2.5.22-rc.1, build 61 · MIT open-source preview**
 Apple Silicon, macOS 26+. Building from source requires Xcode with Swift 6.2+ and macOS 26+ SDK. The app UI and detailed guides are in Chinese.
 
 ## Install from a disk image
 
-Open the DMG, drag QuickVoice Community to the Applications shortcut and launch it from Applications. First-time setup checks microphone access, Accessibility and Simplified Chinese dictation resources. Existing community profiles skip automatic setup. Reopen the guide from Settings → Advanced. For upgrades, quit and back up the old app before replacing it. [Download the lightweight DMG](https://github.com/PineCoda/QuickVoice/releases/download/v2.5.21-rc.2/QuickVoice-2.5.21-b59-Lite.dmg). For SenseVoice, choose a model source in Settings. The app installs both signed libraries and the model on demand (about 248 MB total, or 9.2 MB with an existing verified model). No separate archive download is required. Distribution builds require Developer ID signing and Apple notarization.
+Open the DMG, drag QuickVoice Community to the Applications shortcut and launch it from Applications. First-time setup checks microphone access, Accessibility and Simplified Chinese dictation resources. Existing community profiles skip automatic setup. Reopen the guide from Settings → Advanced. For upgrades, quit and back up the old app before replacing it. [Download the lightweight DMG](https://github.com/PineCoda/QuickVoice/releases/download/v2.5.22-rc.1/QuickVoice-2.5.22-b61-Lite.dmg). For SenseVoice, choose a model source in Settings. The app installs both signed libraries and the model on demand (about 248 MB total, or 9.2 MB with an existing verified model). No separate archive download is required. Distribution builds require Developer ID signing and Apple notarization.
+
+**Upgrading from build 59?** Its old download URL may redirect to a location the app rejects. Upgrade to build 61 and retry in Settings. Existing verified installations can be reused. To stay on build 59, place the [signed archive](https://github.com/PineCoda/QuickVoice/releases/download/v2.5.21-rc.2/QuickVoice-runtime-2.0.4-arm64.tar.bz2) renamed to `runtime.tar.bz2` and the [model](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07/model.int8.onnx) named `model.int8.onnx` in a folder named `SenseVoice.qvsense`. Leave the archive compressed and select the entire folder via 设置 → 常用 → 从文件导入….
+
+## Correct yourself as you speak
+
+Say “明天下午三点，不对，四点发给小王” and QuickVoice can keep the corrected time in “明天下午四点发给小王” (send it to Xiao Wang tomorrow at 4 pm). It also cleans up clear stutters, repeated starts and filler words in Mandarin.
+
+Under 设置 → 常用 → 文字整理, choose 智能, 极速 or 精修. These rules run locally and add no network requests. Choose 原文 to preserve repetitions and corrections. Dictionary replacements still apply. Check important times, numbers and names before sending.
 
 ## Build the basic app
 
