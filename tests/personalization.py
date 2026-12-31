@@ -10,7 +10,8 @@ func expect(_ v: Bool, _ name: String, _ line: Int = #line) {
     if !v { print("FAIL",name,line); exit(1) }
 }
 func edit(_ a:String,_ b:String,_ whole:Bool=false) -> TermEdit? {
-    TermEdit.between(a,b,selectedWhole:whole)
+    let changes = LearningEdit.extract(a,b,selected:whole ? [0..<a.utf16.count] : [])
+    return changes.count == 1 ? changes[0].pair : nil
 }
 let ai=VocabStore.fromText("chat gpt => 我的GPT\n甲词 => 乙词\n乙词 => 丙词\ncodex => Codex Pro\n")
 expect(ai.applyDirectReplacements("请用chat gpt问codex和claude code。") == "请用我的GPT问Codex Pro和Claude Code。","manual overrides")
@@ -63,7 +64,7 @@ expect(a.region(total:16,caret:CFRange(location:3,length:1),verified:true)==nil,
 expect(a.region(total:52,caret:CFRange(location:10,length:0),verified:true)==nil,"oversize")
 let folder=URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
 let storage=PersonalLexicon(folder:folder)
-let file=folder.appendingPathComponent("personal-corrections-v1.json")
+let file=folder.appendingPathComponent("personal-corrections-v2.json")
 let first=UUID()
 expect(storage.record(pair,session:first) == .counted,"first record")
 expect(storage.record(pair,session:first) == .ignored,"double")
@@ -81,7 +82,7 @@ expect(other.remove(pair) && other.active.isEmpty,"remove")
 expect(other.record(pair,session:UUID()) == .counted && other.active.isEmpty,"must relearn")
 var conflict=LearningData()
 let opposite=TermEdit(source:"蓝皮",target:"蓝屏")
-for value in [pair,pair,opposite,pair,pair] { expect(!conflict.record(value,at:Date()),"no oscillation") }
+for (value,count) in zip([pair,pair,opposite,pair,pair],[1,2,1,1,2]) { expect(conflict.record(value,at:Date()) == count,"no oscillation") }
 expect(conflict.active.isEmpty,"no conflict")
 try "bad".write(to:file,atomically:true,encoding:.utf8)
 expect(other.record(pair,session:UUID()) == .failed,"bad file")
@@ -96,7 +97,7 @@ with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     text='import Foundation\nimport Cocoa\nimport Synchronization\n'+vocab+'\n'+anchor+'\n'+cases
     (path/'main.swift').write_text(text.replace('FileManager.default.homeDirectoryForCurrentUser','URL(fileURLWithPath:FileManager.default.currentDirectoryPath)'))
-    for name in ['Correction.swift','Product.swift']:
+    for name in ['Correction.swift','LearningEdits.swift','Product.swift']:
         (path/name).write_text((root/'src'/name).read_text().replace('FileManager.default.homeDirectoryForCurrentUser','URL(fileURLWithPath:FileManager.default.currentDirectoryPath)'))
-    subprocess.run(['swiftc','-O','-swift-version','6','-warnings-as-errors','main.swift','Correction.swift','Product.swift','-o','check'],cwd=tmp,check=True)
+    subprocess.run(['swiftc','-O','-swift-version','6','-warnings-as-errors','main.swift','Correction.swift','LearningEdits.swift','Product.swift','-o','check'],cwd=tmp,check=True)
     subprocess.run(['./check'],cwd=tmp,check=True)

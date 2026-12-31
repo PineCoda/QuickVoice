@@ -121,18 +121,28 @@ struct RecognitionRoute: Sendable {
         for candidate in candidates {
             try Task.checkCancellation()
             if candidate == .sense, !(await senseAvailable()) {
+                try Task.checkCancellation()
+                SenseWorker.releaseModel()
                 if candidate != candidates.last { continue }
                 throw SenseModel.Failure.missing
             }
             guard await beginLocal(candidate, reason) else { throw CancellationError() }
             let raw: String
             do {
-                raw = try await decode(candidate, input.samples)
+                #if QV_SENSE_REUSE
+                    raw = try await SenseWorker.$allowReuse.withValue(engine == .sense && candidate == .sense) {
+                        try await decode(candidate, input.samples)
+                    }
+                #else
+                    raw = try await decode(candidate, input.samples)
+                #endif
                 guard !raw.isEmpty else { throw LocalFailure.empty }
             } catch {
                 try Task.checkCancellation()
                 if error is CancellationError || candidate == candidates.last { throw error }
                 if candidates.last == .sense, !(await senseAvailable()) {
+                    try Task.checkCancellation()
+                    SenseWorker.releaseModel()
                     if let reason, (error as? LocalFailure) == .missing {
                         throw MissingLocalResources(reason: reason)
                     }

@@ -283,26 +283,36 @@ extension AppDelegate {
 
     func microphoneFailed() {
         guard recording == .keyboard, !turn.micDisconnected else { return }
-        // Freeze the valid prefix. Never submit without a stop gesture.
-        turn.micDisconnected = true
         guard localMic.stop(disconnected: true) else {
             abortLocal(.noFrames)
             return
         }
+        awaitExplicitStop()
+    }
+
+    // Frozen, not submitted. Keep the tap binding and Esc active after the deadline.
+    func awaitExplicitStop() {
+        turn.micDisconnected = true
+        optionTimer?.cancel()
+        optionTimer = nil
         statusLine = "录音中断，结束后转写已录部分，可能不完整"
         hud.showInputNotice(tappingToRecord ? "可能不完整，按右 ⌥ 转写" : "可能不完整，松键转写", disconnected: true)
         updateIcon()
         invalidateMenu()
     }
 
-    func endRecordingAndTranscribe() {
+    func endRecordingAndTranscribe(automatic: Bool = false) {
         guard recording == .keyboard, !refuseSecureInput() else { return }
         let clock = Elapsed()
-        turn.releaseKey()
         if !turn.micDisconnected && !localMic.stop() {
             abortLocal(.noFrames)
             return
         }
+        if automatic && (turn.micDisconnected || localMic.incomplete) {
+            awaitExplicitStop()
+            return
+        }
+        turn.releaseKey()
         turn.incompleteAudio = turn.micDisconnected || localMic.incomplete
         if let session = turn.localSession {
             submitLocal(session, elapsed: clock)

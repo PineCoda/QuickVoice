@@ -101,7 +101,7 @@ extension AppDelegate {
         optionTimer = Task { [weak self] in
             do { try await Task.sleep(until: deadline, tolerance: .zero, clock: .continuous) } catch { return }
             guard !Task.isCancelled else { return }
-            self?.finishOptionRecording(seq: seq)
+            self?.finishOptionRecording(seq: seq, timeoutAt: deadline)
         }
     }
 
@@ -115,14 +115,15 @@ extension AppDelegate {
         discardOptionRecording(seq: id)
     }
 
-    func finishOptionRecording(seq: Int, now: ContinuousClock.Instant = .now) {
+    func finishOptionRecording(seq: Int, timeoutAt deadline: ContinuousClock.Instant? = nil) {
         guard seq == sessionSeq, recording == .keyboard, let limit = optionDeadline else { return }
         guard inputAllowed else {
             privacyReset()
             return
         }
-        if now >= limit { optionCooldown = .now + .milliseconds(1500) }
-        endRecordingAndTranscribe()
+        if let deadline, deadline != limit || turn.micDisconnected { return }
+        endRecordingAndTranscribe(automatic: deadline != nil)
+        if deadline != nil && !tappingToRecord { optionCooldown = .now + .milliseconds(1500) }
     }
 
     func discardOptionRecording(seq: Int) {

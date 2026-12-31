@@ -2,7 +2,7 @@
 set -eu
 unset PYTHONOPTIMIZE
 cd "$(dirname "$0")/.."
-set -- config_storage storage_overlap run personalization remote_tail remote_transport recovery focus learning_flow vocabulary live-safety menu routes model pack evaluation
+set -- config_storage storage_overlap run personalization remote_tail remote_transport recovery focus learning_flow learning_ranges learning_edits vocabulary live-safety menu routes model pack resident evaluation
 for suite do
     test -f "tests/$suite.py" || { echo "Missing required test: tests/$suite.py" >&2; exit 1; }
 done

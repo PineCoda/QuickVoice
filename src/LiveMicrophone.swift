@@ -39,6 +39,10 @@ struct PacketContinuity: Sendable {
         expectedFrame = frame.map { $0 + Double(samples) }
         lastDelivery = now
     }
+    func stalled(at now: UInt64) -> Bool {
+        guard let lastDelivery else { return true }
+        return now >= lastDelivery && now - lastDelivery >= 2_000_000_000
+    }
     mutating func checkTail(at now: UInt64) {
         if let lastDelivery, now > lastDelivery, now - lastDelivery > 350_000_000 { incomplete = true }
     }
@@ -91,6 +95,17 @@ private final class MicSink: Sendable {
             return true
         }
         if first { failure() }
+    }
+
+    // Recheck the most recent packet under the same lock that claims the failure.
+    func checkProgress(at now: UInt64) -> Bool {
+        let stalled = state.withLock { s in
+            guard !s.closing, !s.failed, s.timing.stalled(at: now) else { return false }
+            s.failed = true
+            return true
+        }
+        if stalled { failure() }
+        return !stalled
     }
 
     func capture(_ queue: AudioQueueRef, _ buffer: AudioQueueBufferRef, _ stamp: AudioTimeStamp) {
@@ -173,17 +188,11 @@ final class LiveMicrophone {
             }
             guard AudioQueueStart(handle, nil) == noErr else { throw LocalFailure.capture }
             monitor = Task {
-                var previous = 0
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(2))
-                    if Task.isCancelled { return }
-                    let state = sink.state.withLock { $0 }
-                    if state.closing { return }
-                    if state.packetCount == previous && previous == 0 {
-                        sink.fail()
+                    guard !Task.isCancelled, sink.checkProgress(at: DispatchTime.now().uptimeNanoseconds) else {
                         return
                     }
-                    previous = state.packetCount
                 }
             }
         } catch {

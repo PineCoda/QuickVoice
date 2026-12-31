@@ -8,6 +8,7 @@ struct InsertionAnchor: Sendable {
     let start: Int
     let prefixAndSuffix: Int
     let inserted: Int
+    private let replacesSameLength: Bool
     init?(selection: CFRange, total: Int, inserted: Int) {
         guard total >= 0, total <= 10_000_000, selection.location >= 0, selection.length >= 0,
             selection.location <= total, selection.length <= total - selection.location,
@@ -16,6 +17,7 @@ struct InsertionAnchor: Sendable {
         self.start = selection.location
         self.prefixAndSuffix = total - selection.length
         self.inserted = inserted
+        replacesSameLength = selection.length == inserted
     }
     func region(total: Int, caret: CFRange, verified: Bool) -> CFRange? {
         guard total >= prefixAndSuffix, total <= 10_000_536 else { return nil }
@@ -25,13 +27,22 @@ struct InsertionAnchor: Sendable {
         else { return nil }
         // Length changes elsewhere must not extend the read into unrelated suffix text.
         if verified && prefixAndSuffix > start && n > inserted { return nil }
-        if !verified && (n != inserted || caret.location != start + n || caret.length != 0) { return nil }
+        if !verified {
+            guard n == inserted else { return nil }
+            // Equal-length asynchronous paste over a selection can leave *all*
+            // metadata unchanged. Do not read the pre-existing selection.
+            if replacesSameLength
+                && (caret.location != start + n || caret.length != 0)
+            {
+                return nil
+            }
+        }
         return CFRange(location: start, length: n)
     }
 }
 
-// All AX round trips run away from the recording, paste and HUD paths. Never
-// request AXValue, scan a document or fall back to copying the whole field.
+// All AX discovery stays off the recording and HUD paths. Never read AXValue,
+// the selected text, or the contents of an unrelated field.
 struct InitialSelection {
     enum State { case missing, ready, changed }
     private var position: CFRange?
@@ -88,6 +99,25 @@ enum InputPolicy: Sendable {
 
 enum FocusFailure: Sendable { case missing, editing, metadata, none }
 
+/// Only the already verified field crosses to the synchronous commit. No retargeting.
+final class DirectInsertion: @unchecked Sendable {
+    let pid: pid_t
+    private let field: AXUIElement
+    @MainActor private var attempted = false
+
+    fileprivate init(_ field: AXUIElement, pid: pid_t) {
+        self.field = field
+        self.pid = pid
+    }
+
+    // Even a timeout can mean that the recipient already inserted the text.
+    @MainActor func write(_ text: String) -> Bool {
+        guard !attempted, !text.isEmpty else { return false }
+        attempted = true
+        return AXUIElementSetAttributeValue(field, "AXSelectedText" as CFString, text as CFString) == .success
+    }
+}
+
 // AX can announce the same window when the accessibility tree first appears.
 // Remember only a verified change, even if focus subsequently comes back.
 private final class WindowWatch {
@@ -95,6 +125,7 @@ private final class WindowWatch {
         let window: AXUIElement
         let application: AXUIElement
         let moved = Mutex(false)
+        let focus = Mutex<AsyncStream<Void>.Continuation?>(nil)
         init(_ app: AXUIElement, _ window: AXUIElement) {
             self.application = app
             self.window = window
@@ -130,9 +161,13 @@ private final class WindowWatch {
         guard
             AXObserverCreate(
                 pid,
-                { _, app, _, ref in
+                { _, app, notification, ref in
                     guard let ref else { return }
                     let target = Unmanaged<Target>.fromOpaque(ref).takeUnretainedValue()
+                    if notification as String == kAXFocusedUIElementChangedNotification {
+                        target.focus.withLock { _ = $0?.yield(()) }
+                        return
+                    }
                     let event = Event(element: app)
                     DispatchQueue.global(qos: .userInitiated).async { target.check(event.element) }
                 }, &result) == .success, let result,
@@ -144,6 +179,14 @@ private final class WindowWatch {
         observer = result
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
     }
+    // Notifications only wake the bounded initial check. They never select a field.
+    func listen(_ events: AsyncStream<Void>.Continuation) -> Bool {
+        target.focus.withLock { $0 = events }
+        return AXObserverAddNotification(
+            observer, target.application, kAXFocusedUIElementChangedNotification as CFString,
+            Unmanaged.passUnretained(target).toOpaque()) == .success
+    }
+
     deinit {
         CFRunLoopSourceInvalidate(source)
         // Keep the refcon alive until any in-flight main-loop callback has returned.
@@ -158,6 +201,9 @@ private actor InsertedRange {
     private(set) var failure = FocusFailure.missing
     private var initial = InitialSelection()
     private var needsOwnershipCheck = false
+    private var confirmedOwner = false
+    private var editableValue = false
+    private var missingEditor = false
     private(set) var displaced = false
     private var veto = false
     private(set) var protectedInput = false
@@ -171,7 +217,8 @@ private actor InsertedRange {
     private var selection = CFRange()
     private var count = 0
     private var anchor: InsertionAnchor?
-    private var seenInterior = false
+    private var replacing = false
+    private var idleSkips = 0
     private var selectedWhole = false
     private var shrank = false
     private var changedAtEnd: String?
@@ -322,6 +369,7 @@ private actor InsertedRange {
             if explicit { displaced = true }
             return nil
         }
+        confirmedOwner = focused == true && owner != nil
         // A direct focus reference may omit attributes. Explicit contradictions always win.
         if shell || (policy == .standard && direct && !needsOwnershipCheck) { return (child, knownRole) }
         guard focused == true, owner != nil else {
@@ -390,6 +438,7 @@ private actor InsertedRange {
         var writable = DarwinBoolean(false)
         var status = AXUIElementIsAttributeSettable(field, "AXSelectedTextRange" as CFString, &writable)
         if policy == .terminal {
+            if status == .success && !writable.boolValue { veto = true }
             // Terminal's buffer is read-only through AX. Only a live focused, selectable
             // native terminal area is eligible for the normal single paste event.
             if status == .cannotComplete { retryable = true }
@@ -409,6 +458,7 @@ private actor InsertedRange {
             retryable = true
             return false
         }
+        editableValue = valueStatus == .success && value.boolValue
         // WebKit exposes selected-text replacement even on readonly HTML textareas.
         if policy == .safari {
             if valueStatus == .success && !value.boolValue { veto = true }
@@ -460,6 +510,13 @@ private actor InsertedRange {
         return safe(child, role: attr(child, "AXRole") as? String)
     }
 
+    // A recycled AX object alone is inconclusive. Explicit loss of focus on the
+    // original editor is a veto, even before its character count is available.
+    private func checkSwitch(to item: AXUIElement) {
+        guard let field, !CFEqual(field, item), !displaced else { return }
+        if attr(field, "AXFocused") as? Bool == false { displaced = true }
+    }
+
     // An unresolved AX reference can authorize one event, never a correction sample.
     // Keep contrary evidence across retries, including a transient secure field.
     private func inspect(_ item: AXUIElement, currentWindow: AXUIElement?) -> Bool {
@@ -481,12 +538,28 @@ private actor InsertedRange {
         }
         checkOwnership(item, window: currentWindow ?? window)
         guard role == "AXTextField" || role == "AXTextArea" else {
-            // Preserve the existing Terminal fallback for a known window.
+            // A known non-input object is not a cold, unresolved Terminal window.
+            if policy == .terminal, let role,
+                [
+                    "AXStaticText", "AXMenuItem", "AXMenu", "AXLink", "AXCheckBox", "AXRadioButton",
+                    "AXImage", "AXPopUpButton", "AXSlider", "AXScrollBar",
+                ].contains(role)
+            {
+                veto = true
+                return false
+            }
             return currentWindow != nil && field == nil && role != "AXWindow"
         }
         if policy == .terminal && role != "AXTextArea" { veto = true }
+        checkSwitch(to: item)
         if attr(item, "AXFocused") as? Bool == false { displaced = true }
         var writable = DarwinBoolean(false)
+        if policy == .terminal,
+            AXUIElementIsAttributeSettable(item, "AXSelectedTextRange" as CFString, &writable) == .success,
+            !writable.boolValue
+        {
+            veto = true
+        }
         if policy == .safari, AXUIElementIsAttributeSettable(item, "AXValue" as CFString, &writable) == .success,
             !writable.boolValue
         {
@@ -551,7 +624,16 @@ private actor InsertedRange {
         }
     }
 
+    var canRecover: Bool {
+        !veto && !protectedInput && !displaced && (retryable || missingEditor)
+    }
+
+    func listen(_ events: AsyncStream<Void>.Continuation) -> Bool {
+        canRecover && policy != .terminal && watch?.listen(events) == true
+    }
+
     func arm() -> Bool {
+        missingEditor = false
         retryable = false
         failure = .missing
         guard AXIsProcessTrusted(), !Task.isCancelled else { return false }
@@ -566,11 +648,18 @@ private actor InsertedRange {
         }
         rememberWindow(window, app: app)
         guard let (field, role) = focusedField(app, window: window) else {
-            if self.field == nil { retryable = false }
+            if self.field == nil {
+                retryable = false
+                missingEditor = policy != .terminal
+            }
             return false
         }
+        if self.field == nil && policy != .terminal {
+            missingEditor = role == nil || role == "AXWindow" || role == "AXUnknown"
+        }
         failure = .editing
-        guard safe(field, role: role) else { return false }
+        checkSwitch(to: field)
+        guard safe(field, role: role), !displaced, !veto, !protectedInput else { return false }
         // Object replacement precludes verified insertion and learning, but may
         // still qualify for the single event with an unchanged user context.
         if let original = self.field, !CFEqual(original, field) {
@@ -606,6 +695,7 @@ private actor InsertedRange {
         else { return false }
         if !CFEqual(w, window) { displaced = true }
         guard let (f, role) = focusedField(app, window: w) else { return false }
+        checkSwitch(to: f)
         // Check for a switch into a password field even when the identity comparison will fail.
         return safe(f, role: role) && CFEqual(f, field) && !displaced && !veto && !protectedInput
     }
@@ -617,6 +707,31 @@ private actor InsertedRange {
         if initial.selectionMoved(pos) { displaced = true }
         if initial.observe(pos, n) == .changed { return false }
         return !displaced && n == count
+    }
+
+    private func supportsReplacement(_ item: AXUIElement) -> Bool {
+        // Document proxies can acknowledge a setter without updating their DOM or
+        // sending an input event. Inspect only attribute names, never identifiers.
+        var list: CFArray?
+        guard AXUIElementCopyAttributeNames(item, &list) == .success, let names = list as? [String],
+            names.contains("AXSelectedText")
+        else { return false }
+        let document = names.contains("AXDOMIdentifier") || names.contains("AXDOMClassList")
+        if document && names.contains("AXSelectedTextMarkerRange") { return false }
+        var writable = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(item, "AXSelectedText" as CFString, &writable) == .success
+            && writable.boolValue
+    }
+
+    func destination() -> (verified: Bool, direct: DirectInsertion?) {
+        // Movement isn't edit permission. A readonly HTML area can advertise
+        // replacement. Recheck identity, ownership, editable value and caret last.
+        let replaceable = policy != .terminal && selection.length == 0 && field.map(supportsReplacement) == true
+        confirmedOwner = false
+        editableValue = false
+        guard stillFocused(), !Task.isCancelled else { return (false, nil) }
+        guard replaceable, confirmedOwner, editableValue, let field else { return (true, nil) }
+        return (true, DirectInsertion(field, pid: pid))
     }
 
     func insertionObserved(_ units: Int) -> Bool {
@@ -632,63 +747,172 @@ private actor InsertedRange {
         var copy = range
         guard let parameter = AXValueCreate(.cfRange, &copy) else { return nil }
         var value: CFTypeRef?
-        guard
-            AXUIElementCopyParameterizedAttributeValue(field, "AXStringForRange" as CFString, parameter, &value)
-                == .success,
-            let s = value as? String, s.utf16.count == range.length
+        let result = AXUIElementCopyParameterizedAttributeValue(
+            field, "AXStringForRange" as CFString, parameter, &value)
+        // Some editors only expose the attributed variant. Request exactly the
+        // same slice and discard attributes. Never fall back to the whole field.
+        let string: String?
+        switch result {
+        case .success: string = value as? String
+        case .parameterizedAttributeUnsupported, .attributeUnsupported:
+            guard !Task.isCancelled,
+                AXUIElementCopyParameterizedAttributeValue(
+                    field, "AXAttributedStringForRange" as CFString, parameter, &value) == .success
+            else { return nil }
+            string = (value as? NSAttributedString)?.string
+        default: return nil
+        }
+        guard let string, string.utf16.count == range.length else { return nil }
+        return string
+    }
+
+    // Never sample an active input-method composition. Older editors may not
+    // expose this optional range; the selection and size guards still apply.
+    private func composing(_ field: AXUIElement) -> Bool? {
+        var marked: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(field, "AXTextInputMarkedRange" as CFString, &marked)
+        if status == .attributeUnsupported || status == .noValue { return false }
+        var value = CFRange()
+        guard status == .success, let marked, CFGetTypeID(marked) == AXValueGetTypeID(),
+            AXValueGetValue(marked as! AXValue, .cfRange, &value), value.length >= 0
         else { return nil }
-        return s
+        return value.length > 0
     }
 
     enum Sample: Sendable, Equatable {
-        case stop, waiting, verified
-        case edit(TermEdit)
+        case stop(LearningIssue)
+        case waiting(LearningIssue)
+        case verified
+        case selecting, composing, steady
+        case edit([LearningEdit], Int)
+    }
+
+    private var selections = [Range<Int>]()
+    private var lastSnapshot: (text: String, cursor: Int)?
+
+    enum Commit {
+        case resample
+        case stop(LearningIssue)
+        case saved(PersonalLexicon.Event, LearningProgress)
+    }
+
+    func commit(_ edits: [TermEdit], barrier: @MainActor @Sendable () -> LearningIssue?) async -> Commit {
+        guard let dictionary = VocabStore.checked() else { return .stop(.unreadable) }
+        let allowed = edits.filter { !dictionary.manualConflict($0) }
+        guard !allowed.isEmpty else { return .saved(.ignored, LearningProgress(issue: .dictionary)) }
+        // The editor can move while the dictionary loads or the main actor is busy.
+        if let issue = await barrier() { return .stop(issue) }
+        guard !Task.isCancelled, matches(), let field, let anchor, let snapshot = lastSnapshot else {
+            return .stop(protectedInput ? .privacy : .focus)
+        }
+        // A selecting user or a temporarily unavailable slice has not voted.
+        // Do not consume the position until the final sample is conclusive.
+        guard composing(field) == false, let pos = caret(field), let total = attr(field, "AXNumberOfCharacters") as? Int
+        else { return .resample }
+        guard let range = anchor.region(total: total, caret: pos, verified: true) else { return .stop(.outside) }
+        guard pos.length == 0, pos.location == anchor.start + snapshot.cursor,
+            range.length == snapshot.text.utf16.count, text(field, range: range) == snapshot.text
+        else { return .resample }
+        if let issue = await barrier() { return .stop(issue) }
+        guard !Task.isCancelled, matches(), !Task.isCancelled else { return .stop(.focus) }
+        let result = PersonalLexicon.shared.recordBatch(allowed)
+        return .saved(result.event, result.progress)
     }
 
     func check(_ original: String) -> Sample {
-        guard !Task.isCancelled, matches(), let field, let pos = caret(field),
-            let total = attr(field, "AXNumberOfCharacters") as? Int
-        else { return .stop }
+        guard !Task.isCancelled, matches(), let field else {
+            return .stop(protectedInput ? .privacy : .focus)
+        }
+        guard let pos = caret(field), let total = attr(field, "AXNumberOfCharacters") as? Int else {
+            return .waiting(.unsupported)
+        }
+        guard pos.location >= 0, pos.length >= 0, total >= pos.location, pos.length <= total - pos.location else {
+            return .stop(.outside)
+        }
+        guard let marked = composing(field) else { return .waiting(.unsupported) }
+        if marked { return anchor == nil ? .waiting(.unverified) : .composing }
         if anchor == nil {
             guard let a = InsertionAnchor(selection: selection, total: count, inserted: original.utf16.count) else {
-                return .stop
+                return .stop(.outside)
             }
-            guard let range = a.region(total: total, caret: pos, verified: false) else { return .waiting }
-            guard text(field, range: range) == original else { return .stop }
+            guard let range = a.region(total: total, caret: pos, verified: false) else {
+                return .waiting(.unverified)
+            }
+            guard let inserted = text(field, range: range) else { return .waiting(.unsupported) }
+            guard inserted == original else { return .stop(.unverified) }
             anchor = a
-            return .verified
+            // Keep a selection made before the first poll. The exact original
+            // must already be present at the original insertion offset.
+            if pos.length == 0 { return .verified }
         }
-        guard let a = anchor, let range = a.region(total: total, caret: pos, verified: true) else { return .stop }
-        if pos.location < a.start + range.length { seenInterior = true }
+        guard let a = anchor else { return .stop(.unverified) }
+        let length = total - a.prefixAndSuffix
+        // Pinyin composition may temporarily replace a selection with a longer
+        // marked range. Wait using metadata only. Never read the extra characters.
+        if replacing, length != a.inserted,
+            length == 0 || pos.location == a.start + length || (a.prefixAndSuffix > a.start && length > a.inserted),
+            length <= a.inserted + 24, pos.location >= a.start,
+            pos.location + pos.length <= a.start + length
+        {
+            return .waiting(.outside)
+        }
+        guard let range = a.region(total: total, caret: pos, verified: true) else { return .stop(.outside) }
         if pos.location == a.start && pos.length == a.inserted { selectedWhole = true }
-        if pos.length > 0 { return .verified }
-        // Ordinary typing past the end must never grow the observed region.
+        if pos.length > 0 {
+            idleSkips = 0
+            if range.length == a.inserted && (1...24).contains(pos.length) {
+                let start = pos.location - a.start
+                let selection = start..<(start + pos.length)
+                if selections.last != selection { selections.append(selection) }
+                replacing = true
+            }
+            return .selecting
+        }
+        if range.length == a.inserted, pos.location == a.start + range.length,
+            !replacing, lastSnapshot == nil
+        {
+            // Keep polling ownership and selection. When only the final caret
+            // is visible, check the bounded slice once per three idle polls.
+            if idleSkips > 0 {
+                idleSkips -= 1
+                return .verified
+            }
+            idleSkips = 2
+        } else {
+            idleSkips = 0
+        }
         if pos.location == a.start + range.length && range.length > a.inserted && (!shrank || selectedWhole) {
-            return .stop
+            return .stop(.outside)
         }
         if range.length < a.inserted { shrank = true }
-        guard seenInterior || shrank else { return .verified }
-        guard !Task.isCancelled, let current = text(field, range: range), !TermEdit.sensitive(current) else {
-            return .stop
-        }
+        // Equal-length final-word edits can begin and finish between two polls.
+        // The caret can then be exactly where it was after the insertion.
+        guard !Task.isCancelled, let current = text(field, range: range) else { return .waiting(.unsupported) }
+        guard !TermEdit.sensitive(current) else { return .stop(.privacy) }
         if current == original {
             selectedWhole = false
+            replacing = false
             shrank = false
             changedAtEnd = nil
+            lastSnapshot = nil
+            if pos.location == a.start + range.length { selections.removeAll(keepingCapacity: true) }
             return .verified
         }
-        if let previous = changedAtEnd, current != previous && current.hasPrefix(previous) { return .stop }
-        guard let pair = TermEdit.between(original, current, selectedWhole: selectedWhole) else { return .verified }
+        if let previous = changedAtEnd, current != previous && current.hasPrefix(previous) { return .stop(.outside) }
         let cursor = pos.location - a.start
-        let before = current as NSString
-        let matches = before.range(
-            of: pair.target, options: .backwards,
-            range: NSRange(location: 0, length: min(range.length, cursor + pair.target.utf16.count)))
-        guard matches.location != NSNotFound, cursor >= matches.location,
-            cursor <= matches.location + matches.length
-        else { return .verified }
+        if lastSnapshot?.text == current {
+            lastSnapshot?.cursor = cursor
+            return .steady
+        }
+        // A short Latin intermediate can have exactly the same length as
+        // the selected Chinese term. Do not classify its next letter as appending.
+        if current.last.map(TermEdit.latin) != true {
+            replacing = false
+        }
+        lastSnapshot = (current, cursor)
         if pos.location == a.start + range.length { changedAtEnd = current }
-        return .edit(pair)
+        let edits = LearningEdit.extract(original, current, selected: selections)
+        return .edit(edits, cursor)
     }
 }
 
@@ -708,6 +932,7 @@ struct FocusRecovery {
 final class CorrectionMonitor {
     private var probe: InsertedRange?
     private var recovering = false
+    private(set) var direct: DirectInsertion?
     private(set) var failure = FocusFailure.missing
     private(set) var uncertainTarget = false
     private(set) var changedTarget = false
@@ -717,7 +942,11 @@ final class CorrectionMonitor {
     private var task: Task<Void, Never>?
     var enabled = UserDefaults.standard.bool(forKey: "QVStudyEnabled")
     var onChange: ((PersonalLexicon.Event) -> Void)?
+    var onIssue: ((LearningIssue) -> Void)?
+    var barrier: () -> LearningIssue? = { nil }
+    private(set) var progress = LearningProgress()
     func stop() {
+        direct = nil
         primed?.cancel()
         primed = nil
         recovering = false
@@ -730,8 +959,12 @@ final class CorrectionMonitor {
         probe = nil
     }
     func stopObserving() {
-        task?.cancel()
-        task = nil
+        if task != nil {
+            task?.cancel()
+            task = nil
+            probe = nil
+            primed = nil
+        }
     }
     func arm(pid: pid_t?, recovery: FocusRecovery? = nil) {
         stop()
@@ -753,7 +986,7 @@ final class CorrectionMonitor {
                 self.failure = .none
                 return true
             }
-            let canRetry = await reader.retryable
+            let canRetry = await reader.canRecover
             let reason = await reader.failure
             guard !Task.isCancelled, self.probe === reader else { return false }
             self.failure = reason
@@ -766,9 +999,23 @@ final class CorrectionMonitor {
             self.recovering = true
             defer { if self.probe === reader { self.recovering = false } }
             recovery.prepare()
-            for delay in recovery.delays {
-                try? await Task.sleep(for: .milliseconds(delay))
-                guard !Task.isCancelled, recovery.valid() else { return false }
+            let (checks, events) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let watching = await reader.listen(events)
+            let timer = Task {
+                for delay in recovery.delays {
+                    do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                    events.yield(())
+                }
+                // No polling past the normal budget. A late editor may still announce itself.
+                if watching && !recovery.extended { try? await Task.sleep(for: .milliseconds(2700)) }
+                events.finish()
+            }
+            defer {
+                timer.cancel()
+                events.finish()
+            }
+            for await _ in checks.prefix(recovery.delays.count + 3) {
+                guard !Task.isCancelled, self.probe === reader, recovery.valid() else { return false }
                 let recovered = await reader.arm()
                 if !recovered, await !reader.retryable { _ = await reader.permitsUnconfirmed() }
                 if recovered {
@@ -780,7 +1027,7 @@ final class CorrectionMonitor {
                 let latest = await reader.failure
                 guard !Task.isCancelled, self.probe === reader else { return false }
                 self.failure = latest
-                if await !reader.retryable {
+                if await !reader.canRecover {
                     let changed = await reader.displaced
                     if self.probe === reader && changed { self.changedTarget = true }
                     return false
@@ -793,17 +1040,22 @@ final class CorrectionMonitor {
         }
     }
     func stillFocused() async -> Bool {
+        direct = nil
         guard !recovering, let probe, let primed else { return false }
         let ready = await primed.value
         if ready {
-            if await probe.stillFocused(), self.probe === probe { return true }
-            if self.probe === probe {
-                uncertainTarget = true
-                changedTarget = await probe.displaced
+            let target = await probe.destination()
+            if target.verified, self.probe === probe, !Task.isCancelled {
+                direct = target.direct
+                return true
             }
         }
+        let moved = await probe.displaced
         let blocked = await probe.protectedInput
-        if self.probe === probe { protectedInput = blocked }
+        guard self.probe === probe, !Task.isCancelled else { return false }
+        if ready { uncertainTarget = true }
+        changedTarget = changedTarget || moved
+        protectedInput = blocked
         return false
     }
     func unconfirmedAllowed() async -> Bool {
@@ -822,58 +1074,159 @@ final class CorrectionMonitor {
         return { await reader.insertionObserved(units) }
     }
 
+    // A paste request without a verified destination is never a licence to read.
+    func unavailable(_ issue: LearningIssue) {
+        stop()
+        if enabled { onIssue?(issue) }
+    }
+
     func pasted(_ original: String, restore: Bool) {
-        // Never sample terminal output, including when the user has enabled learning.
-        guard enabled, let reader = probe, reader.policy != .terminal, let primed,
-            (2...512).contains(original.utf16.count),
-            !TermEdit.sensitive(original)
-        else {
+        guard task == nil else { return }
+        guard enabled else {
             stop()
             return
         }
-        let id = UUID()
+        guard let reader = probe, let primed else {
+            unavailable(.unavailable)
+            return
+        }
+        guard reader.policy != .terminal else {
+            unavailable(.terminal)
+            return
+        }
+        guard (2...512).contains(original.utf16.count) else {
+            unavailable(.length)
+            return
+        }
+        guard !TermEdit.sensitive(original) else {
+            unavailable(.privacy)
+            return
+        }
+        if let issue = barrier() {
+            unavailable(issue)
+            return
+        }
         let begin = ContinuousClock.now
         let initialGeneration = NSPasteboard.general.changeCount
         task = Task { [weak self] in
-            guard await primed.value, !Task.isCancelled else { return }
+            defer {
+                if self?.probe === reader, !Task.isCancelled {
+                    self?.probe = nil
+                    self?.primed = nil
+                    self?.task = nil
+                    self?.direct = nil
+                }
+            }
+            guard await primed.value, !Task.isCancelled, self?.probe === reader else { return }
             var confirmed = false
-            var previous: TermEdit?
-            var since = begin
+            var settled = false
+            var delay = 0
+            var window = LearningWindow()
             var expected = initialGeneration
-            while !Task.isCancelled && begin.duration(to: .now) < .seconds(24) {
-                try? await Task.sleep(for: .milliseconds(confirmed ? 170 : 75))
-                guard !Task.isCancelled, self?.enabled == true else { return }
+            var missingSince: Duration?
+            var retrySince: Duration?
+            var ignoredSince: Duration?
+            while !Task.isCancelled {
+                if delay > 0 {
+                    do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                }
+                guard !Task.isCancelled, self?.enabled == true, self?.probe === reader else { return }
+                let elapsed = begin.duration(to: .now)
+                guard elapsed < .seconds(24) else {
+                    if !settled { self?.onIssue?(.expired) }
+                    return
+                }
+                if let issue = self?.barrier() {
+                    if !settled { self?.onIssue?(issue) }
+                    return
+                }
                 let generation = NSPasteboard.general.changeCount
                 if generation != expected {
                     // Only QuickVoice's own delayed clipboard restoration is exempt.
-                    guard restore, PasteHelper.restoredGeneration == generation,
-                        begin.duration(to: .now) < .seconds(1)
-                    else { return }
+                    guard restore, PasteHelper.restoredGeneration == generation, elapsed < .seconds(1)
+                    else {
+                        self?.onIssue?(.copied)
+                        return
+                    }
                     expected = generation
                 }
                 let sample = await reader.check(original)
-                guard !Task.isCancelled else { return }
-                switch sample {
-                case .stop: return
-                case .waiting:
-                    if begin.duration(to: .now) > .milliseconds(900) { return }
-                case .verified:
-                    confirmed = true
-                    previous = nil
-                case .edit(let pair):
-                    if previous != pair {
-                        previous = pair
-                        since = .now
-                        continue
-                    }
-                    guard since.duration(to: .now) >= .milliseconds(1200) else { continue }
-                    guard !Task.isCancelled, self?.enabled == true, NSPasteboard.general.changeCount == expected else {
+                guard !Task.isCancelled, self?.enabled == true, self?.probe === reader else { return }
+                let now = begin.duration(to: .now)
+                delay = confirmed ? 170 : 75
+                if case .waiting(let issue) = sample {
+                    // A transient missing AX range must not end the whole session.
+                    // Initial verification keeps its original 900 ms deadline.
+                    let since = missingSince ?? (confirmed ? now : .zero)
+                    missingSince = since
+                    let budget: Duration = confirmed && issue == .outside ? .seconds(3) : .milliseconds(900)
+                    if now - since >= budget {
+                        self?.onIssue?(issue)
                         return
                     }
-                    guard !VocabStore.load().manualConflict(pair) else { return }
-                    let event = PersonalLexicon.shared.record(pair, session: id)
-                    self?.onChange?(event)
+                    continue
+                }
+                if !confirmed && now > .milliseconds(900) {
+                    self?.onIssue?(.unverified)
                     return
+                }
+                missingSince = nil
+                confirmed = true
+                delay = 170
+                switch sample {
+                case .stop(let issue):
+                    if !settled || issue == .privacy { self?.onIssue?(issue) }
+                    return
+                case .waiting: continue
+                case .verified:
+                    ignoredSince = nil
+                    window.observe([], cursor: 0, at: now)
+                    continue
+                case .selecting, .composing:
+                    retrySince = nil
+                    continue
+                case .edit(let edits, let cursor):
+                    retrySince = nil
+                    settled = false
+                    window.observe(edits, cursor: cursor, at: now)
+                    ignoredSince = window.hasPending ? nil : now
+                case .steady: break
+                }
+                if let since = ignoredSince, now - since >= .milliseconds(1200) {
+                    ignoredSince = nil
+                    settled = true
+                    self?.onIssue?(.unsuitable)
+                }
+                guard now < .seconds(24) else { return }
+                var committed = window
+                let ready = committed.ready(at: now)
+                guard !ready.isEmpty else { continue }
+                let receipt = await reader.commit(ready) { [weak self, expected] in
+                    guard let self, !Task.isCancelled, self.enabled, self.probe === reader else { return .focus }
+                    guard begin.duration(to: .now) < .seconds(24) else { return .expired }
+                    guard NSPasteboard.general.changeCount == expected else { return .copied }
+                    return self.barrier()
+                }
+                guard !Task.isCancelled, self?.enabled == true, self?.probe === reader else { return }
+                switch receipt {
+                case .resample:
+                    if let retrySince, now - retrySince >= .milliseconds(900) {
+                        self?.onIssue?(.unsupported)
+                        return
+                    }
+                    if retrySince == nil { retrySince = now }
+                case .stop(let issue):
+                    self?.onIssue?(issue)
+                    return
+                case .saved(let event, let progress):
+                    window = committed
+                    retrySince = nil
+                    settled = true
+                    if let issue = progress.issue { self?.onIssue?(issue) }
+                    guard event != .ignored else { continue }
+                    self?.progress = progress
+                    self?.onChange?(event)
+                    if event == .failed { return }
                 }
             }
         }

@@ -35,7 +35,7 @@ enum PasteHelper {
     // Neither speech nor any text-derived value goes into preferences.
     private static let ownerType = NSPasteboard.PasteboardType("org.quickvoice.community.write-id")
     private static let receiptKey = "QVLastPasteWrite"
-    private static var own: Write?
+    static var onRestoreFailure: (() -> Void)?
 
     private static func remember(_ pb: NSPasteboard, generation: Int, id: String?) {
         guard pb === NSPasteboard.general, pb.changeCount == generation else { return }
@@ -46,30 +46,36 @@ enum PasteHelper {
         UserDefaults.standard.set("\(generation):\(id)", forKey: receiptKey)
     }
 
-    private static func isOurWrite(_ pb: NSPasteboard, items: [NSPasteboardItem]) -> Bool {
-        let generation = pb.changeCount
-        if own == Write(pb, generation) { return true }
-        guard pb === NSPasteboard.general, items.count == 1, let item = items.first,
-            Set(item.types) == Set([.string, transient, ownerType]),
-            let receipt = UserDefaults.standard.string(forKey: receiptKey),
-            receipt.hasPrefix("\(generation):"),
-            let id = item.data(forType: ownerType), id.count == 36,
-            let value = String(data: id, encoding: .utf8), UUID(uuidString: value) != nil,
-            receipt == "\(generation):\(value)", pb.changeCount == generation
+    // Validate only our private marker, never the clipboard text. A newer owner may
+    // have replaced the board before writeObjects returned to us.
+    private static func owns(_ pb: NSPasteboard, at generation: Int, id: String) -> Bool {
+        guard pb.changeCount == generation, let items = pb.pasteboardItems, items.count == 1,
+            let item = items.first, Set(item.types) == Set([.string, transient, ownerType]),
+            item.data(forType: ownerType) == Data(id.utf8)
         else { return false }
-        own = Write(pb, generation)
-        return true
+        return pb.changeCount == generation
+    }
+
+    private static func isOurWrite(_ pb: NSPasteboard) -> Bool {
+        let generation = pb.changeCount
+        guard pb === NSPasteboard.general, let receipt = UserDefaults.standard.string(forKey: receiptKey),
+            receipt.hasPrefix("\(generation):")
+        else { return false }
+        let id = String(receipt.suffix(36))
+        return UUID(uuidString: id) != nil && receipt == "\(generation):\(id)" && owns(pb, at: generation, id: id)
     }
     private static var restoredFrom: Write?
-    private static var pending: (write: Write, original: Snapshot)?
+    private static var pending: (write: Write, id: String, original: Snapshot)?
     private(set) static var restoredGeneration: Int?
 
     private static func snapshot(_ pb: NSPasteboard) -> Snapshot? {
-        if let pending, pending.write == Write(pb, pb.changeCount) { return pending.original }
+        if let pending, pending.write == Write(pb, pb.changeCount) {
+            return owns(pb, at: pending.write.generation, id: pending.id) ? pending.original : nil
+        }
         guard let items = pb.pasteboardItems else { return (pb.types ?? []).isEmpty ? Snapshot() : nil }
         guard items.count <= 8 else { return nil }
         var remaining = 4 * 1024 * 1024
-        var result = Snapshot(wasOwnWrite: own == Write(pb, pb.changeCount))
+        var result = Snapshot(wasOwnWrite: isOurWrite(pb))
         for item in items {
             guard !item.types.isEmpty, item.types.count <= 32,
                 !protectedContent(in: item.types, ownWrite: result.wasOwnWrite)
@@ -85,26 +91,44 @@ enum PasteHelper {
         return result
     }
 
-    private static func restore(_ original: Snapshot, to pb: NSPasteboard, at generation: Int) {
-        guard pb.changeCount == generation else { return }
-        var items: [NSPasteboardItem] = []
-        for parts in original.items {
-            let item = NSPasteboardItem()
-            for (type, data) in parts {
-                guard item.setData(data, forType: type) else { return }
+    private static func empty(_ pb: NSPasteboard, at generation: Int) -> Bool {
+        pb.changeCount == generation && (pb.types ?? []).isEmpty && pb.changeCount == generation
+    }
+
+    private static func restore(_ original: Snapshot, to pb: NSPasteboard, at generation: Int, id: String? = nil) {
+        // Rebuild consumed pasteboard items once after a transient restore failure.
+        // Never re-send the shortcut or clear a newer copy, even on retry.
+        var cleared: Int?
+        for _ in 0...1 {
+            var items: [NSPasteboardItem] = []
+            for parts in original.items {
+                let item = NSPasteboardItem()
+                for (type, data) in parts {
+                    guard item.setData(data, forType: type) else {
+                        onRestoreFailure?()
+                        return
+                    }
+                }
+                items.append(item)
             }
-            items.append(item)
+            if cleared == nil {
+                guard id.map({ owns(pb, at: generation, id: $0) }) ?? empty(pb, at: generation) else { return }
+                cleared = pb.clearContents()
+            }
+            guard let cleared, empty(pb, at: cleared) else { return }
+            guard items.isEmpty || pb.writeObjects(items) else { continue }
+            let restored = pb.changeCount
+            guard restored == cleared else { return }
+            let previousID =
+                original.wasOwnWrite
+                ? original.items.first?[ownerType].flatMap { String(data: $0, encoding: .utf8) } : nil
+            if let previousID, !owns(pb, at: restored, id: previousID) { return }
+            restoredFrom = Write(pb, generation)
+            restoredGeneration = restored
+            remember(pb, generation: restored, id: previousID)
+            return
         }
-        guard pb.changeCount == generation else { return }
-        pb.clearContents()
-        if !items.isEmpty, !pb.writeObjects(items) { return }
-        restoredFrom = Write(pb, generation)
-        restoredGeneration = pb.changeCount
-        let restored = pb.changeCount
-        own = original.wasOwnWrite ? Write(pb, restored) : nil
-        let id =
-            original.wasOwnWrite ? original.items.first?[ownerType].flatMap { String(data: $0, encoding: .utf8) } : nil
-        remember(pb, generation: restored, id: id)
+        if let cleared, empty(pb, at: cleared) { onRestoreFailure?() }
     }
 
     static var generation: Int { NSPasteboard.general.changeCount }
@@ -125,7 +149,7 @@ enum PasteHelper {
         let items = board.pasteboardItems ?? []
         if items.contains(where: { protectedContent(in: $0.types, ownWrite: true) }) { return true }
         let marked = types.contains(transient) || items.contains { $0.types.contains(transient) }
-        return marked && !isOurWrite(board, items: items)
+        return marked && !isOurWrite(board)
     }
 
     /// No paste event. Do not replace a user's newer copy, including one made while recording.
@@ -138,7 +162,7 @@ enum PasteHelper {
         if let written = plan?.written { return board.changeCount == written }
         guard allowed() else { return false }
         if let cleared = plan?.cleared {
-            guard board.changeCount == cleared else { return false }
+            guard empty(board, at: cleared) else { return false }
         } else if !unchanged(since: start) {
             return false
         }
@@ -152,7 +176,6 @@ enum PasteHelper {
         let board = NSPasteboard.general
         board.clearContents()
         let ok = board.setString(text, forType: .string)
-        own = nil
         remember(board, generation: board.changeCount, id: nil)
         return ok
     }
@@ -266,39 +289,39 @@ enum PasteHelper {
         plan.cleared = cleared
         pending = nil
         restoredGeneration = nil
-        guard pb.writeObjects([item]) else {
+        guard empty(pb, at: cleared), pb.writeObjects([item]) else {
             if let original { restore(original, to: pb, at: cleared) }
             return false
         }
-        let generation = pb.changeCount
+        // clearContents claimed this generation. Our write fills it without
+        // changing ownership. Never adopt a newer count, even with a replayed ID.
+        plan.cleared = nil
+        let generation = cleared
         let write = Write(pb, generation)
-        own = write
-        plan.written = generation
-        defer { remember(pb, generation: generation, id: id) }
-        guard focused(), pb.changeCount == generation else {
+        guard owns(pb, at: generation, id: id) else { return false }
+        guard focused(), owns(pb, at: generation, id: id) else {
             if let original {
-                restore(original, to: pb, at: generation)
-            } else if pb.changeCount == generation, let items = pb.pasteboardItems, items.count == 1,
-                items[0].data(forType: ownerType) == Data(id.utf8), pb.changeCount == generation
-            {
+                restore(original, to: pb, at: generation, id: id)
+            } else if owns(pb, at: generation, id: id) {
                 // No snapshot was requested. Revoke only this aborted write, never a later copy.
                 let empty = pb.clearContents()
                 // Permit a separately authorized fallback only while this exact
                 // empty generation is still ours. Never send another paste.
                 plan.written = nil
                 plan.cleared = empty
-                own = nil
                 remember(pb, generation: empty, id: nil)
             }
             return false
         }
+        plan.written = generation
         post()
+        remember(pb, generation: generation, id: id)
         if let original {
-            pending = (write, original)
+            pending = (write, id, original)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 guard let state = pending, state.write == write else { return }
                 pending = nil
-                restore(state.original, to: pb, at: generation)
+                restore(state.original, to: pb, at: generation, id: state.id)
             }
         }
         return true

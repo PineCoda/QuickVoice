@@ -163,14 +163,12 @@ extension AppDelegate {
         guard recording == .keyboard, !turn.micDisconnected, let uid = turn.micUID else { return }
         if !available {
             // Keep the captured part. A device notification is never a submission gesture.
-            turn.micDisconnected = true
             guard localMic.stop(disconnected: true) else {
                 abortLocal(.device)
                 return
             }
-            statusLine = "麦克风已断开，结束后转写已录部分"
-            hud.showInputNotice(tappingToRecord ? "已断开，按右 ⌥ 转写" : "已断开，松键转写", disconnected: true)
-            updateIcon()
+            awaitExplicitStop()
+            return
         } else if turn.followsDefault, let currentDefault {
             turn.defaultChanged = currentDefault != uid
             hud.showInputNotice(turn.defaultChanged ? "本句仍用原麦克风" : nil, disconnected: false)

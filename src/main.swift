@@ -23,6 +23,7 @@ if volume?.volumeIsReadOnly == true && volume?.volumeName == "QuickVoice Install
 }
 // LocalChoice migration writes defaults during AppDelegate initialization.
 let firstLaunch = SetupGuide.shouldOffer(in: CommunityDirectory.url)
+if firstLaunch { SetupGuide.markPending() }
 let delegate = AppDelegate()
 delegate.offerSetup = firstLaunch
 app.delegate = delegate

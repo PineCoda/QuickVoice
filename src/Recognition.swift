@@ -44,15 +44,19 @@ enum PublicSpelling {
 struct RecognitionEvents: Sendable {
     var onPolish: @MainActor @Sendable (PolishOutcome) -> Void = { _ in }
     var allowRequest: @MainActor @Sendable () -> Bool = { true }
-    var onOriginal: @MainActor @Sendable (_ raw: String, _ willPolish: Bool) -> Bool = { _, _ in true }
+    var onOriginal: @MainActor @Sendable (_ raw: String, _ willPolish: Bool, _ recognizedAt: UInt64) -> Bool = {
+        _, _, _ in true
+    }
     var asrBudget: Duration?
     var toolHints = false
     var custom: ExtensionService?
 
-    func accept(_ text: String, polish: Bool = false) async throws {
+    func accept(_ text: String, polish: Bool = false, recognizedAt: UInt64 = DispatchTime.now().uptimeNanoseconds)
+        async throws
+    {
         try Task.checkCancellation()
         guard !text.isEmpty else { return }
-        guard await onOriginal(text, polish) else { throw CancellationError() }
+        guard await onOriginal(text, polish, recognizedAt) else { throw CancellationError() }
         try Task.checkCancellation()
     }
 

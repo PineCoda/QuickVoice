@@ -15,7 +15,21 @@ func exercise() async throws {
     let speech = (0..<32000).map { Int16($0 % 2 == 0 ? 6400 : -6400) }
     let short = silence + speech + silence
     let long = silence + Array(repeating: speech, count: 8).flatMap { $0 } + silence
-    let tag = "2.5.6-b43-cloud"
+    let tag = CommandLine.arguments[1] + "-cloud"
+    let term = TermEdit(source: "益菌", target: "义军")
+    let store = PersonalLexicon.shared
+    check(store.recordBatch([term, term, term]).event == .promoted)
+    for sample in [VoiceInput.remote(short), .keyboard(short)] {
+        var local = cfg
+        local.mode = .fast
+        reset { $0.asr = "北宋的益菌出征。益菌感染。" }
+        let result = try await Transcriber.transcribe(
+            input: sample, config: local, events: RecognitionEvents(toolHints: true))
+        check(result == "北宋的义军出征。益菌感染。")
+        check(snapshot().paths == ["asr"] && !snapshot().privateHint)
+    }
+    check(store.remove(term))
+    print("PASS remote and keyboard use the local context rule, one mock ASR each and no personal hints")
     let expected = ["asr"]
     for (i, audio) in [short, short, short, long, long, long].enumerated() {
         reset {
@@ -203,7 +217,7 @@ func extensions() async throws {
     ledger.begin(1)
     let hooks = RecognitionEvents(
         allowRequest: { ledger.startRequest(1) },
-        onOriginal: { text, polish in
+        onOriginal: { text, polish, _ in
             check(text == "甲词" && !polish)
             return ledger.capture(text, for: 1)
         },
@@ -217,7 +231,7 @@ func extensions() async throws {
     config.mode = .polish
     reset { $0.asr = "嗯，甲词发给我" }
     let stale = RecognitionEvents(
-        onOriginal: { text, polish in
+        onOriginal: { text, polish, _ in
             check(polish && text == "嗯，甲词发给我" && snapshot().paths == ["asr"])
             return false
         }, toolHints: true)

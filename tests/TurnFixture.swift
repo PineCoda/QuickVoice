@@ -7,6 +7,15 @@ import Cocoa
     static var modifiers: NSEvent.ModifierFlags = []
     static var clickDuringCommit = false
     static var unknown = false
+    static var direct: DirectInsertion?
+    static var writes = 0
+    static var accepted = true
+    static var inserted = ""
+    static func insert(_ text: String) -> Bool {
+        writes += 1
+        inserted += text
+        return accepted
+    }
     static var held = false
     static var waiting: CheckedContinuation<Bool, Never>?
     static func check() async -> Bool {
@@ -22,6 +31,20 @@ import Cocoa
 
 extension AppDelegate {
     func exerciseTurnIsolation() async throws {
+        var phases = TurnPhases(capture: 60)
+        precondition(phases.sample(sent: 101) == nil)
+        phases.original = 50
+        phases.finished = 63
+        precondition(phases.sample(sent: 68) == PhaseTimes(capture: 60, recognition: 0, editing: 3, dispatch: 5))
+        phases.original = 302
+        phases.finished = 710
+        precondition(phases.sample(sent: 721) == PhaseTimes(capture: 60, recognition: 242, editing: 408, dispatch: 11))
+        precondition(phases.sample(sent: 59) == nil && Elapsed().ms(at: 0) == 0)
+        var stats = PhaseStats()
+        stats.add(phases.sample(sent: 721)!, route: .chat)
+        precondition(stats.summary.contains("60 / 242 / 408 / 11") && stats.summary.contains("联网尝试润色"))
+        stats.add(PhaseTimes(), route: .fallback)
+        precondition(stats.summary.contains("30 / 121 / 204 / 5") && stats.summary.contains("回退本机"))
         var count = PasteHelper.calls
         let pcm = [Int16](repeating: 660, count: 16_000)
         config.openaiApiKey = "fixture"
@@ -85,11 +108,14 @@ extension AppDelegate {
                         frontmost: 22, clicksAndScrolls: baseline.clicksAndScrolls &+ 1,
                         keyChanges: FocusGate.context.keyChanges)
                 }
+                let priorSamples = diagnostics.phases.count
                 turn.remoteAudioMs = scenario == "long" ? 9854 : 1000
                 submit(.remote(pcm), elapsed: Elapsed())
                 await pending?.value
                 if expected { count += 1 }
                 precondition(PasteHelper.calls == count && turn.deviceTurn == nil, scenario)
+                precondition(diagnostics.phases.count == priorSamples + (expected ? 1 : 0), scenario)
+                if expected { precondition(diagnostics.phases.summary.contains("联网")) }
                 if scenario == "otherKey" {
                     precondition(diagnostics.remoteBlocks[.modifiers, default: 0] == previousModifiers)
                     precondition(diagnostics.remoteBlocks[.keys, default: 0] == previousKeys + 1)
@@ -251,6 +277,108 @@ extension AppDelegate {
         FocusGate.unknown = false
         FocusGate.context = OptionTap.Context(frontmost: 22, clicksAndScrolls: 0)
         print("PASS uncertain focus only sends once without app switch, click, scroll or key")
+        let previousRestore = config.restoreClipboard
+        let marker = "测试中🌲"
+        for mode in [
+            "direct", "timeout", "unsupported", "unknown", "newCopy", "anotherPID", "protectedBoard",
+            "pointer", "key", "epoch", "snapshotSwitch", "secure", "terminal",
+        ] {
+            reset()
+            config.restoreClipboard = !["timeout", "key"].contains(mode)
+            FocusGate.context = OptionTap.Context(frontmost: 22, clicksAndScrolls: 0)
+            FocusGate.direct =
+                ["unsupported", "snapshotSwitch"].contains(mode)
+                ? nil : .fixture(mode == "anotherPID" ? 44 : 22)
+            FocusGate.inserted = ""
+            FocusGate.accepted = mode != "timeout"
+            FocusGate.unknown = mode == "unknown"
+            PasteHelper.switchOnSnapshot = mode == "snapshotSwitch"
+            PasteHelper.denied = mode == "protectedBoard"
+            let writes = FocusGate.writes
+            let snapshots = PasteHelper.snapshots
+            let copies = PasteHelper.fallbacks.count
+            startSession(.keyboard)
+            recording = nil
+            switch mode {
+            case "pointer": FocusGate.context = OptionTap.Context(frontmost: 22, clicksAndScrolls: 1)
+            case "key": FocusGate.context.keyChanges += 1
+            case "epoch": inputEpoch += 1
+            case "newCopy": PasteHelper.generation += 1
+            case "secure": secureInput = true
+            case "terminal": turn.inputPolicy = .terminal
+            default: break
+            }
+            let seq = sessionSeq
+            for _ in 0..<2 {
+                await complete(.success(marker), seq: seq, elapsed: Elapsed(), snapshot: config)
+            }
+            let attempted = mode == "direct" || mode == "timeout"
+            if ["unsupported", "unknown", "terminal"].contains(mode) { count += 1 }
+            precondition(PasteHelper.calls == count, mode)
+            precondition(FocusGate.writes == writes + (attempted ? 1 : 0), mode)
+            precondition(FocusGate.inserted == (attempted ? marker : ""), mode)
+            if attempted {
+                precondition(PasteHelper.snapshots == snapshots && PasteHelper.fallbacks.count == copies, mode)
+            }
+            if mode == "timeout" {
+                precondition(recent.unsent == marker && statusLine.contains("写入未确认") && turn.delivery == nil)
+            }
+            if mode == "direct" { precondition(statusLine.hasPrefix("已请求直写")) }
+            if mode == "unsupported" { precondition(PasteHelper.snapshots > snapshots) }
+            secureInput = false
+            stopAll()
+        }
+        config.restoreClipboard = previousRestore
+        PasteHelper.denied = false
+        PasteHelper.switchOnSnapshot = false
+        FocusGate.direct = nil
+        FocusGate.unknown = false
+        FocusGate.accepted = true
+        FocusGate.context = OptionTap.Context(frontmost: 22, clicksAndScrolls: 0)
+        print("PASS both routes share one commit, timeout after insertion, snapshot, PID and interaction checks")
+        // Use the real turn controller and asynchronous mock responses. Posting is a test sink only.
+        config.mode = .adaptive
+        for review in [false, true] {
+            reset {
+                $0.asr = review ? "呃，周一通知小王。" : "我想，我想先看一下。"
+                $0.polish = $0.asr
+                $0.asrDelay = 35
+                $0.polishDelay = 60
+            }
+            startSession(.remote)
+            let clock = Elapsed()
+            try await Task.sleep(for: .milliseconds(15))
+            let before = diagnostics.phases.count
+            submit(.remote(pcm), elapsed: clock)
+            await pending?.value
+            count += 1
+            precondition(PasteHelper.calls == count && turn.phases == nil)
+            precondition(snapshot().paths == (review ? ["asr", "chat"] : ["asr"]))
+            precondition(diagnostics.phases.count == before + 1)
+            guard let (parts, route) = diagnostics.phases.last else { preconditionFailure() }
+            precondition(route == (review ? .chat : .cloud))
+            precondition(parts.capture >= 14 && parts.recognition >= 34 && (!review || parts.editing >= 59))
+            let sum = parts.capture + parts.recognition + parts.editing + parts.dispatch
+            precondition(sum <= clock.ms && !diagnostics.summary.contains("小王"))
+            print("PASS delayed offline ASR, local/attempted polish and dispatch", parts.description())
+        }
+        config.mode = .fast
+        let prior = diagnostics.phases.count
+        reset { $0.status = 401 }
+        startSession(.remote)
+        submit(.remote(pcm), elapsed: Elapsed())
+        await pending?.value
+        precondition(pending == nil && turn.phases == nil && prior == diagnostics.phases.count)
+        precondition(PasteHelper.calls == count)
+        reset { $0.asrDelay = 120 }
+        startSession(.remote)
+        submit(.remote(pcm), elapsed: Elapsed())
+        let interrupted = pending
+        cancelPending()
+        await interrupted?.value
+        precondition(pending == nil && turn.phases == nil && prior == diagnostics.phases.count)
+        precondition(PasteHelper.calls == count)
+        print("PASS failed and cancelled turns leave no unfinished clocks")
         reset()
         FocusGate.held = true
         startSession(.remote)
@@ -342,11 +470,14 @@ extension AppDelegate {
                 diagnostics.prepared = 24
                 setPaused(true, reason: .screenLock)
                 precondition(diagnostics.summary == InputDiagnostics().summary)
+                precondition(cloudTimes.samples.isEmpty && nativeTimes.samples.isEmpty && turn.phases == nil)
             } else {
                 startSession(.keyboard)
             }
+            let beforeStale = diagnostics.phases.count
             FocusGate.release()
             await old?.value
+            precondition(diagnostics.phases.count == beforeStale && turn.phases == nil)
             precondition(PasteHelper.calls == count && pending == nil && snapshot().paths == ["asr"])
             if pause {
                 precondition(recent.options.isEmpty && turn.targetPID == nil)
@@ -356,6 +487,7 @@ extension AppDelegate {
                 stopAll()
             }
         }
+        print("PASS release phase sums, early Apple output, sent only, stale callbacks and lock reset")
         for _ in 0..<3 {
             startSession(.remote)
             recording = nil

@@ -5,13 +5,18 @@ extension AppDelegate {
     var supportsSense: Bool { SenseWorker.supported }
     var sensePresent: Bool { SenseWorker.ready }
 
-    var modelPending: Bool { supportsSense && SenseModel.shared.status == .pending }
+    var modelPending: Bool {
+        supportsSense && (SenseModel.shared.status == .pending || (sensePresent && SenseRuntime.shared.pending))
+    }
 
     func verifyPendingModel() {
         guard !verifyingModel, modelPending, !modelBusy else { return }
         verifyingModel = true
         Task { [weak self] in
-            _ = await Task.detached(priority: .utility) { try? SenseModel.shared.verifiedFile() }.value
+            await Task.detached(priority: .utility) {
+                _ = try? SenseRuntime.shared.verifiedRoot()
+                _ = try? SenseModel.shared.verifiedFile()
+            }.value
             guard let self else { return }
             self.verifyingModel = false
             self.syncLocalEngine()
@@ -24,6 +29,7 @@ extension AppDelegate {
     func canUseSelectedEngine() -> Bool {
         syncLocalEngine()
         guard engine == .sense && !sensePresent else { return true }
+        SenseWorker.releaseModel()
         statusLine = supportsSense ? "增强包还没装好" : "当前构建无增强引擎，请改回自动"
         hud.showResult(statusLine, isError: true)
         invalidateMenu()
@@ -35,6 +41,7 @@ extension AppDelegate {
         guard engine != .cloud, !isRecording, pending == nil else { return }
         let target = localChoice.resolve(senseInstalled: sensePresent)
         guard target != engine else { return }
+        SenseWorker.releaseModel()
         engine = target
         UserDefaults.standard.set(target.rawValue, forKey: "QV26Engine")
         if localEnabled { refreshNativeStatus() }
@@ -45,6 +52,7 @@ extension AppDelegate {
     func setRoute(local: Bool) {
         guard !settingsLocked else { return }
         turn.cancelPrevious()
+        SenseWorker.releaseModel()
         engine = local ? localChoice.resolve(senseInstalled: sensePresent) : .cloud
         UserDefaults.standard.set(engine.rawValue, forKey: "QV26Engine")
         statusLine = "待命"
@@ -91,7 +99,7 @@ extension AppDelegate {
         }
         if modelPending {
             verifyPendingModel()
-            menu.addItem(withTitle: "正在校验增强模型…", action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: "正在校验增强包…", action: nil, keyEquivalent: "")
             return
         }
         guard !sensePresent else { return }
@@ -149,6 +157,7 @@ extension AppDelegate {
 
     func startModelTask(from file: URL?, mirror: SenseModel.Mirror = .huggingFace) {
         guard supportsSense, modelTask == nil, !isRecording, pending == nil, !sensePresent else { return }
+        SenseWorker.releaseModel()
         modelNotice = nil
         modelProgress = file == nil ? "增强包下载中 0% · 点这里取消" : "正在导入增强包 · 点这里取消"
         invalidateMenu()
@@ -164,7 +173,9 @@ extension AppDelegate {
                         self.progressLabel?.stringValue = self.modelProgress.components(separatedBy: " · ").first ?? ""
                     }
                 }
-                notice = SenseWorker.ready ? Self.modelReady : "已导入模型，请下载配套运行库"
+                notice =
+                    SenseWorker.ready && !SenseRuntime.shared.pending
+                    ? Self.modelReady : "已导入模型，请下载或修复运行库"
             } catch {
                 notice =
                     Task.isCancelled
@@ -180,6 +191,8 @@ extension AppDelegate {
             self.modelNotice = notice
             if !self.isRecording && self.pending == nil { self.statusLine = notice }
             self.syncLocalEngine()
+            self.verifyPendingModel()
+            self.guide?.update()
             self.refreshSettings()
             self.invalidateMenu()
         }

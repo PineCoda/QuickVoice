@@ -41,6 +41,10 @@ sh src/Sense/check.sh &&
 
 选「仅本机」，在「高级 → 本机识别用」选择自动、苹果或增强包。自动模式优先使用就绪的增强包，否则使用苹果听写。固定选择增强包但资源不可用时需要补齐资源或改回自动。
 
+### 驻留实验
+
+常规构建在一句完成后退出助手。只有增强版可在编译时设置 `QV_SENSE_REUSE=1`。该实验不会改变轻量版的离线运行库，也不需要把个人配置拷进测试目录。详见[性能对照](Performance.md)。
+
 ### 制作离线包并测试
 
 官方轻量版需要匹配的签名运行库。离线准备时将 [QuickVoice-runtime-2.0.4-arm64.tar.bz2](https://github.com/PineCoda/QuickVoice/releases/download/v2.5.21-rc.2/QuickVoice-runtime-2.0.4-arm64.tar.bz2) 和模型放在 QV_SENSE_DIR 中，执行 `QV_SIGNED_RUNTIME=1 sh src/Sense/pack.sh`。旧的自编译包如使用上游临时签名库，需重新打包，可复用原模型。

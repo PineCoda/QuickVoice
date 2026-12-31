@@ -1,9 +1,28 @@
 import Cocoa
 
+/// A write request is the point of no return, including a timeout or a lost reply.
+@MainActor
+enum InputDelivery {
+    case blocked, pasted, direct, uncertain
+
+    static func send(
+        _ text: String, to pid: pid_t?, direct: DirectInsertion?, plan: PasteHelper.Plan?,
+        stable: () -> Bool
+    ) -> Self {
+        guard let pid, pid > 0, let plan, !text.isEmpty, !Task.isCancelled else { return .blocked }
+        if let direct {
+            guard direct.pid == pid, stable() else { return .blocked }
+            return direct.write(text) ? .direct : .uncertain
+        }
+        return PasteHelper.paste(text, plan: plan, targetPID: pid, stable: stable) ? .pasted : .blocked
+    }
+}
+
 extension AppDelegate {
     private enum PasteTarget { case verified, unconfirmed, blocked }
 
     func submitLocal(_ session: LocalSession, elapsed: Elapsed) {
+        turn.phases = TurnPhases(capture: elapsed.ms)
         // Freeze provider and target at key-down. This path cannot invoke the cloud client.
         recording = nil
         turn.localSession = nil
@@ -24,7 +43,11 @@ extension AppDelegate {
             do {
                 let answer = try await session.end()
                 guard !Task.isCancelled, let self else { return }
-                guard self.received(answer.original, for: seq, elapsed: elapsed, polishing: false) else {
+                guard
+                    self.received(
+                        answer.original, for: seq, elapsed: elapsed, polishing: false, recognizedAt: answer.recognizedAt
+                    )
+                else {
                     if self.sessionSeq == seq { self.abortLocal(.interrupted) }
                     return
                 }
@@ -35,6 +58,7 @@ extension AppDelegate {
     }
 
     func submit(_ input: VoiceInput, elapsed: Elapsed) {
+        turn.phases = TurnPhases(capture: elapsed.ms)
         let service = engine == .cloud && recording == input.source ? extensions.selected(for: input.source) : nil
         recording = nil
         let seq = sessionSeq
@@ -80,27 +104,40 @@ extension AppDelegate {
             _ = recent.finish(seq)
             return
         }
+        turn.phases?.finished = elapsed.ms
         if local {
             turn.stopSpinner()
         }
         var plan: PasteHelper.Plan?
+        var direct: DirectInsertion?
         var target = PasteTarget.blocked
         var checkedContext: OptionTap.Context?
         if case .success(let text) = result, !text.isEmpty, inputAllowed, !secureInput {
-            // A lazy pasteboard owner can take time. Revalidate the window, control and
-            // selection *after* obtaining the snapshot, before posting any event.
+            // Check protection and our own receipt first. Defer the contents snapshot until paste is needed.
             if PasteHelper.unchanged(since: turn.clipboardGeneration) {
-                plan = PasteHelper.prepare(restoreClipboard: snapshot.restoreClipboard, targetPID: turn.targetPID)
+                plan = PasteHelper.prepare(restoreClipboard: false, targetPID: turn.targetPID)
             }
             guard !Task.isCancelled, sessionSeq == seq else { return }
             let beforeCheck = OptionTap.Context.current()
             checkedContext = beforeCheck
-            let focus = await learning.stillFocused()
+            func resolve() async -> PasteTarget {
+                let focus = await learning.stillFocused()
+                guard !Task.isCancelled, sessionSeq == seq else { return .blocked }
+                direct = nil
+                if focus && !learning.uncertainTarget {
+                    if turn.inputPolicy != .terminal { direct = learning.direct }
+                    return .verified
+                }
+                return await learning.unconfirmedAllowed() ? .unconfirmed : .blocked
+            }
+            target = await resolve()
             guard !Task.isCancelled, sessionSeq == seq else { return }
-            if focus && !learning.uncertainTarget {
-                target = .verified
-            } else if await learning.unconfirmedAllowed() {
-                target = .unconfirmed
+            if direct == nil, target != .blocked, plan != nil, snapshot.restoreClipboard,
+                PasteHelper.unchanged(since: turn.clipboardGeneration)
+            {
+                // A lazy clipboard owner can take time. Verify the target again *after* the snapshot.
+                plan = PasteHelper.prepare(restoreClipboard: true, targetPID: turn.targetPID)
+                target = await resolve()
             }
             if beforeCheck != OptionTap.Context.current() || NSEvent.pressedMouseButtons != 0 {
                 guard !Task.isCancelled, sessionSeq == seq else { return }
@@ -122,12 +159,12 @@ extension AppDelegate {
         }
         handleTranscriptionResult(
             result, seq: seq, elapsed: elapsed, snapshot: snapshot,
-            local: local, target: target, plan: plan, checkedContext: checkedContext,
+            local: local, target: target, plan: plan, direct: direct, checkedContext: checkedContext,
             triggerDiagnostic: triggerDiagnostic)
     }
 
-    // Never retry the keystroke. A delayed editor could otherwise insert the same phrase twice.
-    func observeDelivery(seq: Int, check: @escaping @Sendable () async -> Bool) {
+    // Receipt alone cannot prove that the editor updated its data model. Do not resend.
+    func observeDelivery(seq: Int, directText: String? = nil, check: @escaping @Sendable () async -> Bool) {
         turn.delivery = Task { [weak self] in
             for delay in [100, 260] {
                 do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
@@ -136,6 +173,7 @@ extension AppDelegate {
                 guard self.canObserve(seq) else { return }
                 if moved || delay == 260 {
                     if moved { self.diagnostics.responded += 1 } else { self.diagnostics.unconfirmed += 1 }
+                    if !moved, let directText { self.recent.keepUnsent(directText, for: seq) }
                     self.statusLine = moved ? "输入框已响应" : "已发送，请看输入框"
                     self.invalidateMenu()
                     // Unavailable metadata is not a failed paste. Keep the detail in the menu only.
@@ -149,7 +187,8 @@ extension AppDelegate {
         !Task.isCancelled && seq == sessionSeq && inputAllowed && !secureInput
             && turn.targetEpoch == inputEpoch && turn.targetPID != nil
             && turn.targetPID == NSWorkspace.shared.frontmostApplication?.processIdentifier
-            && statusLine.hasPrefix("已发送粘贴") && recent.options.contains { $0.id == seq }
+            && (statusLine.hasPrefix("已发送粘贴") || statusLine.hasPrefix("已请求直写"))
+            && recent.options.contains { $0.id == seq }
     }
 
     private func recordDelivery(
@@ -197,7 +236,7 @@ extension AppDelegate {
 
     private func handleTranscriptionResult(
         _ res: Result<String, Error>, seq: Int, elapsed: Elapsed, snapshot: AppConfig, local: Bool = false,
-        target: PasteTarget, plan: PasteHelper.Plan? = nil,
+        target: PasteTarget, plan: PasteHelper.Plan? = nil, direct: DirectInsertion? = nil,
         checkedContext: OptionTap.Context? = nil, triggerDiagnostic: InputDiagnostics.RemoteBlock? = nil
     ) {
         guard seq == sessionSeq else {
@@ -205,6 +244,8 @@ extension AppDelegate {
             return
         }
         pending = nil
+        // A failed or empty turn has no dispatch sample. Never carry its partial clocks forward.
+        defer { if seq == sessionSeq { turn.phases = nil } }
         if case .success(let text) = res, !text.isEmpty {
             // A local adapter without a separate raw result can still offer its final text.
             recent.capture(text, for: seq)
@@ -226,37 +267,53 @@ extension AppDelegate {
                     return checkedContext == OptionTap.Context.current() && NSEvent.pressedMouseButtons == 0
                 }
                 // Both paths use exactly the same interaction and privacy gate.
-                let posted =
+                let eligible =
                     target != .blocked && !restricted && inputAllowed && !learning.changedTarget
                     && turn.targetEpoch == inputEpoch && turn.targetPID != nil
                     && turn.targetPID == NSWorkspace.shared.frontmostApplication?.processIdentifier
                     && turn.startContext != nil && turn.startContext == checkedContext
                     && PasteHelper.unchanged(since: turn.clipboardGeneration)
-                    && PasteHelper.paste(text, plan: plan, targetPID: turn.targetPID, stable: stable)
+                let delivery: InputDelivery =
+                    eligible
+                    ? .send(text, to: turn.targetPID, direct: target == .verified ? direct : nil, plan: plan) {
+                        stable() && !secureInput && inputAllowed && seq == sessionSeq && turn.targetEpoch == inputEpoch
+                            && turn.targetPID == NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    } : .blocked
+                let posted = delivery != .blocked
+                let ms = elapsed.milliseconds
+                if posted, let phases = turn.phases, let sample = phases.sample(sent: Int(ms)) {
+                    let route: PhaseStats.Route =
+                        local ? (engine == .cloud ? .fallback : .local) : (phases.chat ? .chat : .cloud)
+                    diagnostics.phases.add(sample, route: route)
+                }
                 if !restricted {
                     recordDelivery(
                         posted: posted, focus: target == .verified, checkedContext: checkedContext,
                         triggerDiagnostic: triggerDiagnostic, units: text.utf16.count, stable: stable)
                 }
-                if let original = turn.lastOriginalTime {
-                    lastBreakdown = "松键至首份结果 \(original) ms · 后处理与发送 \(max(0,elapsed.ms-original)) ms"
-                }
-                if posted && !unconfirmed {
+                if delivery == .uncertain {
+                    diagnostics.unconfirmed += 1
+                    learning.unavailable(.unverified)
+                    recent.keepUnsent(text, for: seq)
+                    statusLine = (turn.incompleteAudio ? "可能不完整 · " : "") + "写入未确认，请先核对输入框"
+                    hud.showResult(statusLine, isError: true)
+                } else if posted && !unconfirmed {
                     if !turn.incompleteAudio, let check = learning.deliveryCheck(units: text.utf16.count) {
-                        observeDelivery(seq: seq, check: check)
+                        observeDelivery(seq: seq, directText: delivery == .direct ? text : nil, check: check)
                     }
-                    learning.pasted(text, restore: snapshot.restoreClipboard)
+                    learning.pasted(text, restore: delivery == .pasted && snapshot.restoreClipboard)
                 } else {
-                    learning.stop()
+                    learning.unavailable(restricted ? .privacy : .unavailable)
                 }
-                let ms = elapsed.milliseconds
                 QVLogger.log(
                     "Result mode=\(local ? "local" : snapshot.mode.rawValue) chars=\(text.count) posted=\(posted) totalMs=\(Int(ms.rounded()))"
                 )
+                if delivery == .uncertain { break }
                 if posted {
                     if local { nativeTimes.add(ms) } else { cloudTimes.add(ms) }
                     let time = LatencyHistory.label(ms)
-                    statusLine = "已发送粘贴 · \(text.count) 字 · \(time)"
+                    let action = delivery == .direct ? "已请求直写" : "已发送粘贴"
+                    statusLine = "\(action) · \(text.count) 字 · \(time)"
                     if turn.incompleteAudio { statusLine = "录音可能不完整，请核对文字" }
                     if unconfirmed { statusLine = (turn.incompleteAudio ? "可能不完整 · " : "") + "已发送，请看输入框" }
                     hud.showResult(
@@ -311,6 +368,14 @@ extension AppDelegate {
             self.invalidateMenu()
             self.refreshSettings()
         }
+        mi.onNotice = { [weak self] notice in
+            guard let self, self.recording == .remote else { return }
+            let held = notice == .incomplete
+            if held { self.turn.incompleteAudio = true }
+            self.statusLine = held ? "已暂停，请松键转写已录部分" : "将到 5 分钟，请松键"
+            self.hud.showInputNotice(self.statusLine, disconnected: held)
+            self.invalidateMenu()
+        }
         mi.onRelease = { [weak self] in
             guard let self, self.recording == .remote else { return }
             self.turn.noteRemoteRelease()
@@ -335,7 +400,7 @@ extension AppDelegate {
         mi.onVoiceChunk = { [weak self] samples in
             guard let self, self.recording == .remote else { return true }
             guard let session = self.turn.localSession else { return false }
-            session.push(samples)
+            if !session.push(samples) { self.miRemote?.holdPrefix() }
             return true
         }
         mi.onVoiceFinish = { [weak self] samples, interrupted, elapsed, late in

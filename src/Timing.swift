@@ -4,6 +4,67 @@ struct Elapsed: Sendable {
     private let start = DispatchTime.now().uptimeNanoseconds
     var milliseconds: Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 }
     var ms: Int { Int(milliseconds) }
+
+    func ms(at instant: UInt64) -> Int {
+        instant <= start ? 0 : Int((instant - start) / 1_000_000)
+    }
+}
+
+// All boundaries use the same monotonic release clock. Earlier Apple predictions cost
+// zero post-release milliseconds. A paste request is not a receipt from the editor.
+struct TurnPhases {
+    let capture: Int
+    var original: Int?
+    var finished: Int?
+    var chat = false
+
+    func sample(sent: Int) -> PhaseTimes? {
+        guard let original, let finished, capture >= 0, sent >= capture else { return nil }
+        let raw = min(sent, max(capture, original))
+        let ready = min(sent, max(raw, finished))
+        return PhaseTimes(capture: capture, recognition: raw - capture, editing: ready - raw, dispatch: sent - ready)
+    }
+}
+
+struct PhaseTimes: Equatable {
+    var capture = 0
+    var recognition = 0
+    var editing = 0
+    var dispatch = 0
+
+    func description(divisor: Int = 1) -> String {
+        "\(capture / divisor) / \(recognition / divisor) / \(editing / divisor) / \(dispatch / divisor)"
+    }
+}
+
+struct PhaseStats {
+    enum Route: String {
+        case local = "本机"
+        case cloud = "联网"
+        case chat = "联网尝试润色"
+        case fallback = "回退本机"
+    }
+    private var sums = PhaseTimes()
+    private(set) var last: (PhaseTimes, Route)?
+    private(set) var count = 0
+
+    mutating func add(_ sample: PhaseTimes, route: Route) {
+        count += 1
+        sums.capture += sample.capture
+        sums.recognition += sample.recognition
+        sums.editing += sample.editing
+        sums.dispatch += sample.dispatch
+        last = (sample, route)
+    }
+
+    var summary: String {
+        guard let (values, route) = last else { return "暂无已派发的分段耗时" }
+        return """
+            收尾 / 识别 / 整理 / 派发（毫秒）
+            最近一次（\(route.rawValue)） \(values.description())
+            本次运行 \(count) 句平均 \(sums.description(divisor: count))
+            """
+    }
 }
 
 struct LatencyHistory {
@@ -31,6 +92,7 @@ enum PolishOutcome: Sendable { case accepted, rejected, timeout }
 
 /// Volatile aggregates only. No identifiers, timestamps, text, or per-utterance history.
 struct InputDiagnostics {
+    var phases = PhaseStats()
     enum Outcome { case sent, focus, editing, metadata, changed, board, empty, failed }
     private(set) var counts: [Outcome: Int] = [:]
     enum RemoteBlock: String, CaseIterable {
@@ -113,14 +175,14 @@ struct InputDiagnostics {
             ? "暂无遥控器数据"
             : """
             遥控器 \(remoteCount) 次，疑似积压 \(delayedCount) 次
-            遥控器发出粘贴/尝试：不足 5 秒 \(shortSent)/\(shortAttempts)，至少 5 秒 \(longSent)/\(longAttempts)
+            遥控器请求输入/尝试：不足 5 秒 \(shortSent)/\(shortAttempts)，至少 5 秒 \(longSent)/\(longAttempts)
             共 \(packets) 包，其中尾包 \(tailPackets) 个
             平均录音 \(audioMs / remoteCount) ms，平均收尾 \(drainMs / remoteCount) ms
             首个尾包最晚到达 \(latestFirstMs.map { "\($0) ms" } ?? "暂无")
             """
         return """
             兼容请求回读开启 \(prepared)，待确认 \(preparationPending)，出错 \(preparationFailed)
-            发出粘贴 \(counts[.sent, default:0])，控件响应 \(responded)，未确认 \(unconfirmed)
+            请求输入 \(counts[.sent, default:0])，控件响应 \(responded)，未确认 \(unconfirmed)
             编辑能力未确认 \(counts[.editing, default:0])，选区或字数异常 \(counts[.metadata, default:0])
             输入框未就绪 \(counts[.focus, default:0])，目标变化 \(counts[.changed, default:0])
             补查后发送 \(recovered)，剪贴板或发送受阻 \(counts[.board, default:0])
@@ -130,6 +192,7 @@ struct InputDiagnostics {
 
             \(timing)\(detail.isEmpty ? "" : "\n遥控器拦截分项（可重叠）：" + detail)
 
+            \(phases.summary)
             只在内存汇总，锁屏、休眠或退出后清零。
             控件响应不能证明文字完整，字数变化也可能来自整理。
             """

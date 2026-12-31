@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var inputPreparation: Task<Void, Never>?
     var menuDirty = true
     var learnEvent: String?
+    var learningForm: LearningForm?
     var statusItem: NSStatusItem!
     var config: AppConfig = AppConfig()
     var localReleaseMonitor: Any?
@@ -45,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastRoute: String?
     var showWords = UserDefaults.standard.bool(forKey: "QV2ShowLiveWords")
     var offerSetup = false
+    var setupRetry: Task<Void, Never>?
     var guide: SetupGuide?
     var localInstalled: Bool?
     private var resourceCheck: Task<Void, Never>?
@@ -83,7 +85,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let recent = RecentTranscripts()
     var toolHints = UserDefaults.standard.bool(forKey: "QVPublicToolHints")
     var extensions = RecognitionExtensions()
-    var lastBreakdown: String?
 
     func applyPreferences() {
         if UserDefaults.standard.bool(forKey: "QVHasClipboardOverride") {
@@ -111,15 +112,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        PasteHelper.onRestoreFailure = { [weak self] in
+            self?.statusLine = "剪贴板恢复失败，请检查剪贴板"
+            self?.invalidateMenu()
+            if let self, !self.isRecording, self.pending == nil, self.pauses.isEmpty {
+                self.hud.showResult("剪贴板恢复失败", isError: true)
+            }
+        }
         let loaded = AppConfig.load()
         config = loaded.config
         applyPreferences()
         Task.detached(priority: .utility) { SpeechEdits.warmUp() }
         // Prime the executable integrity cache away from the first recognition request.
         verifyPendingModel()
-        if SenseWorker.ready {
-            Task.detached(priority: .utility) { _ = try? SenseRuntime.shared.verifiedRoot() }
-        }
         connectivity.start()
         protectSession()
         inputDevices.start { [weak self] in self?.inputDevicesChanged() }
@@ -127,18 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         VocabStore.ensureDefaultFile()
         _ = ProductInfo.running
         if !PersonalLexicon.shared.reload() { learnEvent = "个人学习表不可用，已保留原文件" }
-        learning.onChange = { [weak self] event in
-            guard let self else { return }
-            switch event {
-            case .promoted:
-                self.learnEvent = "已学会一条纠错，可在个人学习词库移除"
-                if !self.isRecording && !self.checkingOption && self.pending == nil { self.hud.showResult("已学会 1 条纠错") }
-            case .failed: self.learnEvent = "个人学习表写入失败"
-            default: return
-            }
-            self.invalidateMenu()
-            self.refreshSettings()
-        }
+        bindLearning()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.autosaveName = "QuickVoiceCommunity.Primary"

@@ -25,6 +25,7 @@ struct NativeResult: Sendable {
     let firstMs: Double?
     let replayFrames: Int
     let attempts: Int
+    let recognizedAt: UInt64
     let readyAt: UInt64
     let omittedFloorFrames: Int
 }
@@ -182,7 +183,7 @@ final class LocalSession: Sendable {
         var attempts = 0
         var omitted = 0
         var first: UInt64?
-        var ready: (text: String, time: UInt64, raw: String)?
+        var ready: (text: String, time: UInt64, raw: String, recognized: UInt64)?
         var canSpeculate = speculate
         do {
             for try await pcm in input {
@@ -221,8 +222,9 @@ final class LocalSession: Sendable {
                     let h = try await current.finish()
                     first = first ?? h.first
                     attempts += 1
+                    let recognized = DispatchTime.now().uptimeNanoseconds
                     let text = await clean(h.text).trimmingCharacters(in: .whitespacesAndNewlines)
-                    ready = (text, DispatchTime.now().uptimeNanoseconds, h.text)
+                    ready = (text, DispatchTime.now().uptimeNanoseconds, h.text, recognized)
                     pass = nil
                 }
             }
@@ -231,8 +233,9 @@ final class LocalSession: Sendable {
             if let current = pass {
                 let h = try await current.finish()
                 first = first ?? h.first
+                let recognized = DispatchTime.now().uptimeNanoseconds
                 let text = await clean(h.text).trimmingCharacters(in: .whitespacesAndNewlines)
-                ready = (text, DispatchTime.now().uptimeNanoseconds, h.text)
+                ready = (text, DispatchTime.now().uptimeNanoseconds, h.text, recognized)
                 pass = nil
             }
             guard let ready, !ready.text.isEmpty else { throw LocalFailure.empty }
@@ -240,7 +243,8 @@ final class LocalSession: Sendable {
             return NativeResult(
                 original: ready.raw, text: ready.text, frames: frames,
                 firstMs: first.map { Double($0 - start) / 1_000_000 },
-                replayFrames: replayFrames, attempts: attempts, readyAt: ready.time, omittedFloorFrames: omitted)
+                replayFrames: replayFrames, attempts: attempts, recognizedAt: ready.recognized,
+                readyAt: ready.time, omittedFloorFrames: omitted)
         } catch {
             await pass?.cancel()
             throw error

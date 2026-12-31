@@ -138,8 +138,9 @@ extension AppDelegate {
 
     private func addRecordingMenu(to menu: NSMenu) {
         if recording == .remote {
-            addHeader("● 正在听遥控器", to: menu)
-            addNote(miRemote?.finishing == true ? "正在收尾…" : "松开话筒键就结束", to: menu)
+            addHeader(turn.incompleteAudio ? "已暂停接收" : "● 正在听遥控器", to: menu, warn: turn.incompleteAudio)
+            let release = turn.incompleteAudio ? "请松键转写已录部分" : "松开话筒键就结束"
+            addNote(miRemote?.finishing == true ? "正在收尾…" : release, to: menu)
         } else if let left = optionRemaining {
             let used = max(0, OptionTap.recordingLimit - left)
             if turn.micDisconnected {
@@ -147,7 +148,7 @@ extension AppDelegate {
             } else {
                 addHeader(String(format: "● 正在录音　%d:%02d", used / 60, used % 60), to: menu)
             }
-            if left <= 30 {
+            if left <= 30 && !turn.micDisconnected {
                 let warn = NSMenuItem(title: "还剩 \(left) 秒，到时会自动转写", action: nil, keyEquivalent: "")
                 warn.attributedTitle = NSAttributedString(
                     string: warn.title, attributes: [.foregroundColor: NSColor.systemOrange])
@@ -169,7 +170,7 @@ extension AppDelegate {
         }
         if recording == .keyboard {
             if turn.micDisconnected {
-                addNote("麦克风已断开，只能转写已录部分", to: menu)
+                addNote("请确认转写已录部分，或取消", to: menu)
             } else if turn.defaultChanged {
                 addNote("本句仍用原麦克风，下句跟随系统", to: menu)
             }
@@ -224,7 +225,8 @@ extension AppDelegate {
             addModelActions(to: menu, busy: false)
             addAction("改回自动（先用苹果自带的）", #selector(restoreAutoLocal), to: menu)
         } else if unsent {
-            addHeader("文字没能自动填进去", to: menu, warn: true)
+            let unsure = statusLine.contains("写入未确认") || statusLine == "已发送，请看输入框"
+            addHeader(unsure ? "请先核对输入框，避免重复输入" : "文字没能自动填进去", to: menu, warn: true)
             menu.addItem(.separator())
             addRecoveryItems(to: menu)
             addAction("清除暂存文字", #selector(forgetRecent(_:)), to: menu).representedObject = sessionSeq
@@ -232,14 +234,19 @@ extension AppDelegate {
         } else {
             let response = statusLine == "输入框已响应"
             let unconfirmed = statusLine.hasPrefix("已发送，请看输入框")
+            let direct = statusLine.hasPrefix("已请求直写")
             let pasted =
-                (statusLine.hasPrefix("已发送粘贴") || response || unconfirmed) && options.contains { $0.id == sessionSeq }
-            let heading = response || unconfirmed ? statusLine : "已发送粘贴指令"
+                (statusLine.hasPrefix("已发送粘贴") || direct || response || unconfirmed)
+                && options.contains { $0.id == sessionSeq }
+            let heading = response || unconfirmed ? statusLine : (direct ? "已请求直写" : "已发送粘贴指令")
             addHeader(pasted ? heading : "准备好了", to: menu)
             if let notice = idleNotice { addNote(notice, to: menu) }
             if !pasted {
                 addNote(triggerHint, to: menu)
                 addRemoteLine(to: menu)
+            }
+            if learning.enabled, let learnEvent, !menuSecure {
+                addNote("学习 · " + learnEvent, to: menu)
             }
             if lastRelaunch { addNote("新版已装好，退出后重新打开就能用", to: menu) }
             addModelProgress(to: menu)
@@ -266,7 +273,7 @@ extension AppDelegate {
         let line = statusLine
         if line.hasPrefix("安全输入已开启") && !menuSecure { return nil }
         let routine = [
-            "待命", "已发送粘贴", "输入框已响应", "已发送，请看输入框", "已复制文字", "已清除暂存文字", "设置已保存", "已绑定", "轻按右 Option",
+            "待命", "已发送粘贴", "已请求直写", "输入框已响应", "已发送，请看输入框", "已复制文字", "已清除暂存文字", "设置已保存", "已绑定", "轻按右 Option",
             "已恢复按住说话", "未自动粘贴", Self.modelReady,
         ]
         if routine.contains(where: { line.hasPrefix($0) }) { return nil }
@@ -390,7 +397,7 @@ extension AppDelegate {
     @objc func clearTimes() {
         diagnostics = InputDiagnostics()
         turn.originalUnits = nil
-        lastBreakdown = nil
+        turn.phases = nil
         nativeTimes = LatencyHistory()
         cloudTimes = LatencyHistory()
         invalidateMenu()
@@ -415,6 +422,7 @@ extension AppDelegate {
     @objc func toggleLearning() {
         learning.stopObserving()
         learning.enabled.toggle()
+        learnEvent = nil
         UserDefaults.standard.set(learning.enabled, forKey: "QVStudyEnabled")
         invalidateMenu()
     }
@@ -423,7 +431,7 @@ extension AppDelegate {
         guard let pair = item.representedObject as? [String], pair.count == 2 else { return }
         learning.stopObserving()
         let ok = PersonalLexicon.shared.remove(TermEdit(source: pair[0], target: pair[1]))
-        learnEvent = ok ? "已删除。想让它重新学会，需要再改 3 次" : "删除失败，原词表已保留"
+        learnEvent = ok ? "已删除。重新订正 3 处可以再学会" : "删除失败，原词表已保留"
         invalidateMenu()
     }
 

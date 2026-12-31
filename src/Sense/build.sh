@@ -29,8 +29,13 @@ else
         codesign --force --sign - "$libs/$f"
     done
 fi
+# Keep the runtime-only build compatible with existing offline packs.
+set -- "$dir"/*.swift
+if [ "${QV_SENSE_REUSE:-0}" = 1 ]; then
+    set -- -D QV_SENSE_REUSE "$dir/../SenseFrames.swift" "$@"
+fi
 swiftc -target arm64-apple-macosx26.0 -swift-version 6 -warnings-as-errors -O -whole-module-optimization -parse-as-library \
     -import-objc-header "$runtime/c-api.h" -L "$libs" -lsherpa-onnx-c-api \
-    -Xlinker -rpath -Xlinker @executable_path/../Frameworks "$dir"/*.swift -o "$helper"
+    -Xlinker -rpath -Xlinker @executable_path/../Frameworks "$@" -o "$helper"
 strip -S -x "$helper"
 codesign --force --sign - "$helper"

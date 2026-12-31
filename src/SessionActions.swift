@@ -11,13 +11,17 @@ extension AppDelegate {
                 guard let self, self.inputAllowed, !self.secureInput else { return false }
                 return self.recent.startRequest(seq)
             },
-            onOriginal: { [weak self] text, willPolish in
-                self?.received(text, for: seq, elapsed: elapsed, polishing: willPolish) ?? false
+            onOriginal: { [weak self] text, willPolish, recognizedAt in
+                self?.received(text, for: seq, elapsed: elapsed, polishing: willPolish, recognizedAt: recognizedAt)
+                    ?? false
             },
             toolHints: toolHints, custom: custom)
     }
 
-    func received(_ original: String, for seq: Int, elapsed: Elapsed, polishing: Bool) -> Bool {
+    func received(
+        _ original: String, for seq: Int, elapsed: Elapsed, polishing: Bool,
+        recognizedAt: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Bool {
         guard inputAllowed else {
             if seq == sessionSeq { privacyReset() }
             return false
@@ -27,7 +31,8 @@ extension AppDelegate {
             if seq != sessionSeq { invalidateMenu() }
             return false
         }
-        turn.lastOriginalTime = elapsed.ms
+        turn.phases?.original = elapsed.ms(at: recognizedAt)
+        turn.phases?.chat = polishing
         turn.originalUnits = original.utf16.count
         if polishing {
             statusLine = "原文已暂存，正在整理…"
@@ -43,7 +48,7 @@ extension AppDelegate {
         turn.delivery = nil
         turn.cancelPrevious()
         recent.clear()
-        turn.lastOriginalTime = nil
+        turn.phases = nil
         turn.originalUnits = nil
         learning.stop()
     }
@@ -104,6 +109,7 @@ extension AppDelegate {
     @objc func forgetRecent(_ sender: NSMenuItem) {
         guard sender.representedObject as? Int == sessionSeq, !isRecording, pending == nil else { return }
         // A deliberate clear also revokes outstanding work that could refill the slots.
+        SenseWorker.releaseModel()
         resetRecent()
         statusLine = "已清除暂存文字"
         hud.hide()
@@ -114,6 +120,7 @@ extension AppDelegate {
     @objc func cancelProcessing(_ sender: NSMenuItem) {
         guard !isRecording, pending != nil, sender.representedObject as? Int == sessionSeq else { return }
         cancelPending()
+        SenseWorker.releaseModel()
         _ = recent.finish(sessionSeq)
         learning.stop()
         statusLine = "已取消处理"

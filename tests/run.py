@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from fixtures import TESTS, closed_client, module
+from fixtures import TESTS, build_tag, closed_client, module
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
@@ -15,4 +15,4 @@ with tempfile.TemporaryDirectory() as tmp:
         (root / (name + ".swift")).write_text(module(name))
     subprocess.run(["swiftc", "-swift-version", "6", "-O", "-whole-module-optimization",
                     "-warnings-as-errors", *files, "-o", "check"], cwd=root, check=True)
-    subprocess.run(["./check"], cwd=root, check=True, timeout=35)
+    subprocess.run(["./check", build_tag()], cwd=root, check=True, timeout=35)

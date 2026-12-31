@@ -21,6 +21,7 @@ final class FloatingHUD {
         inputNotice = message
         if let message { label.stringValue = message } else if let liveLabel { label.stringValue = liveLabel }
         if disconnected {
+            if !shortcut.isHidden { shortcut.stringValue = "右 ⌥ 转写    Esc 取消" }
             dotView.layer?.backgroundColor = NSColor.systemOrange.cgColor
             for bar in bars { bar.isHidden = true }
         }
@@ -116,6 +117,7 @@ final class FloatingHUD {
     }
 
     private func updateShortcut(_ elapsed: TimeInterval) {
+        guard bars.first?.isHidden != true else { return }
         let remaining = max(0, OptionTap.recordingLimit - Int(elapsed))
         if remaining <= 30 {
             shortcut.textColor = .systemOrange

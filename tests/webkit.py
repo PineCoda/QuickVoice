@@ -11,7 +11,8 @@ source = source[:source.index("    private func text(")]
 source = source.replace("private actor InsertedRange", "@MainActor private final class InsertedRange")
 source += r'''
     func accepts(_ item: AXUIElement, role: String) -> Bool {
-        safe(item, role: role) && caret(item) != nil && attr(item, "AXNumberOfCharacters") is Int
+        precondition(!supportsReplacement(item), "Document controls must never rely on a setter receipt alone")
+        return safe(item, role: role) && caret(item) != nil && attr(item, "AXNumberOfCharacters") is Int
     }
 }
 
@@ -78,7 +79,7 @@ import WebKit
         window.orderOut(nil)
         print("textarea, readonly, input, readonly, password, disabled", accepted)
         guard accepted == [true, false, true, false, false, false] else { exit(1) }
-        print("PASS own offscreen WebKit controls only. No Safari or target delivery test.")
+        print("PASS own offscreen WebKit controls, no direct setter. No Safari or target delivery test.")
         exit(0)
     }
 }

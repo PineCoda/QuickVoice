@@ -1,11 +1,19 @@
 """Build tests from the production files, with isolated storage and no live client."""
 from pathlib import Path
+import re
 
 SRC = Path(__file__).resolve().parent.parent / "src"
 TESTS = SRC.parent / "tests"
 HOME = "URL(fileURLWithPath: FileManager.default.currentDirectoryPath)"
 REQUEST_FILES = "CommunityDirectory Vocabulary AppConfig ADPCMDecoder RemoteStream VoiceInput Timing Recognition SpeechEdits SpokenCorrection PolishGuard Transcriber"
-UI_FILES = "ModelTransfer SenseRuntime SenseModel ModelMenu RecognitionRoute SenseWorker AudioInput RemoteF5 MiRemoteATVV RecentTranscripts FloatingHUD AppDelegate SetupGuide TurnState AppMenu TurnProcessing MenuBar SessionActions SessionPrivacy DesktopInput OptionTap KeyboardMode Keyboard CloudModel CloudSettings SettingsLayout Settings"
+UI_FILES = "ModelTransfer SenseRuntime SenseModel ModelMenu RecognitionRoute SenseWorker SenseFrames SenseReuse AudioInput RemoteF5 MiRemoteATVV RecentTranscripts FloatingHUD AppDelegate SetupGuide TurnState AppMenu TurnProcessing MenuBar SessionActions SessionPrivacy DesktopInput OptionTap KeyboardMode Keyboard CloudModel CloudSettings SettingsLayout Settings LearningForm"
+
+
+def build_tag():
+    manifest = (SRC / "build.sh").read_text()
+    def field(key):
+        return re.search(r"<key>" + key + r"</key>\s*<string>([0-9.]+)</string>", manifest).group(1)
+    return field("CFBundleShortVersionString") + "-b" + field("CFBundleVersion")
 
 
 def sandbox(source):

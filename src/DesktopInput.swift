@@ -226,7 +226,7 @@ extension AppDelegate {
         let epoch = inputEpoch
         let seq = sessionSeq
         let extended = (target == .browsers || target == .editors) && target?.enabled == true
-        let deadline = ContinuousClock.now + .milliseconds(extended ? 3000 : 300)
+        let deadline = ContinuousClock.now + .seconds(3)
         // A second key-down baseline here would race the trigger's release.
         // Both snapshots use the turn's interaction counts, including trigger credit.
         let unchanged = { [weak self] in

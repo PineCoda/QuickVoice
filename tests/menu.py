@@ -1,5 +1,6 @@
 """Smoke-test the menu with no system status item, fields, clipboard, hardware or running app."""
 from pathlib import Path
+import os
 import re
 import subprocess as sp
 import tempfile
@@ -10,6 +11,7 @@ from fixtures import SRC, REQUEST_FILES, UI_FILES, combine, module
 from fixtures import closed_client, TESTS
 entry = module("main")
 assert entry.index('first == "--version"') < entry.index("SetupGuide.shouldOffer") < entry.index("AppDelegate()")
+assert entry.index("if firstLaunch { SetupGuide.markPending() }") < entry.index("AppDelegate()")
 assert "delegate.offerSetup = firstLaunch" in entry
 assert "if offerSetup { openSetupGuide() }" in module("AppDelegate")
 s = closed_client()
@@ -29,7 +31,10 @@ assert "IsSecureEventInputEnabled()" not in s
 s=s.replace("var supportsSense: Bool { SenseWorker.supported }","")
 s=s.replace("var sensePresent: Bool { SenseWorker.ready }","")
 s=s.replace("    var modelTask: Task<Void, Never>?","    var supportsSense = true\n    var sensePresent = true\n    var modelTask: Task<Void, Never>?")
-s=s.replace("var modelPending: Bool { supportsSense && SenseModel.shared.status == .pending }","var modelPending: Bool { false }")
+i=s.index("    var modelPending: Bool {")
+j=s.index("    func verifyPendingModel()", i)
+s=s[:i]+s[j:]
+s=s.replace("    var sensePresent = true","    var sensePresent = true\n    var modelPending = false")
 assert "var sensePresent = true" in s
 # Simulated session resumes and toggle actions must never prepare a real application.
 assert s.count("let app = NSWorkspace.shared.frontmostApplication,") == 1
@@ -42,6 +47,8 @@ s = s.replace("var decode: Decode = Self.decodeLocal", """var decode: Decode = {
 assert "var decode: Decode = Self.decodeLocal" not in s and "URLSessionConfiguration.default" not in s
 assert s.count("focus = await learning.stillFocused()") == 1
 s = s.replace("focus = await learning.stillFocused()", "focus = await FocusGate.check()")
+assert s.count("direct = learning.direct") == 1
+s = s.replace("direct = learning.direct", "direct = FocusGate.direct")
 s = s.replace("let beforeCheck = OptionTap.Context.current()", "let beforeCheck = FocusGate.context")
 s = s.replace("beforeCheck != OptionTap.Context.current()", "beforeCheck != FocusGate.context")
 s = s.replace("checkedContext == OptionTap.Context.current() && NSEvent.pressedMouseButtons == 0", "checkedContext == FocusGate.context")
@@ -65,6 +72,7 @@ s += """
     func set(_ v: Bool, forKey key:String) { values[key] = v }
 }
 @MainActor enum PasteHelper {
+    static var onRestoreFailure: (() -> Void)?
     static var generation = 0
     static func unchanged(since start:Int) -> Bool { start == generation }
     static var protectedField = false
@@ -79,10 +87,19 @@ s += """
     static var copies: [String] = []
     static var restoredGeneration: Int?
     struct Plan {}
-    static func prepare(restoreClipboard: Bool, targetPID: pid_t?) -> Plan? { Plan() }
+    static var snapshots = 0
+    static var denied = false
+    static var switchOnSnapshot = false
+    static func prepare(restoreClipboard: Bool, targetPID: pid_t?) -> Plan? {
+        if restoreClipboard {
+            snapshots += 1
+            if switchOnSnapshot { FocusGate.context.keyChanges &+= 1 }
+        }
+        return denied ? nil : Plan()
+    }
     static func paste(_ text:String,plan: Plan?,targetPID:pid_t?,stable: () -> Bool)->Bool {
         if FocusGate.clickDuringCommit { FocusGate.context = OptionTap.Context(frontmost:22,clicksAndScrolls:2) }
-        guard stable() else { return false }
+        guard plan != nil, stable() else { return false }
         calls += 1
         return true
     }
@@ -147,6 +164,12 @@ s = s.replace("CBCentralManager.authorization == .denied", "false")
 s = s.replace("panel.window.makeKeyAndOrderFront(nil)", "/* offscreen setup */").replace("NSApp.activate()", "/* offscreen */")
 assert "panel.window.makeKeyAndOrderFront" not in s
 s = s.replace("NSWorkspace.shared.open(url)", "_ = url")
+# Keep the actual button, validation, callbacks and storage. Do not show sheets offscreen.
+assert s.count("parent.beginSheet(form.panel)") == 1
+s = s.replace("let parent = settingsWindow, parent.isVisible, parent.attachedSheet == nil",
+              "let parent = settingsWindow, parent.attachedSheet == nil")
+s = s.replace("parent.beginSheet(form.panel) { [weak form] _ in form?.cancel() }", "_ = parent")
+assert "beginSheet(form.panel)" not in s
 assert not any(t in s for t in ("panel.orderFrontRegardless()", "learning.arm(pid: turn.targetPID",
                                     "Microphones.inputDevices()",
                                     "AVCaptureDevice.authorizationStatus", "NSPasteboard.general"))
@@ -274,6 +297,33 @@ extension AppDelegate {
         toggleLearning()
         precondition(!learning.enabled)
         _ = VocabStore.load()
+        func progressText() -> String? {
+            (vocabularyRows().first { $0.0 == "学习进度" }?.1.first as? NSTextField)?.stringValue
+        }
+        precondition(progressText() == nil)
+        toggleLearning()
+        precondition(progressText() == "暂无待学词")
+        let special = TermEdit(source:"益菌",target:"义军")
+        for n in 1...3 {
+            let receipt = PersonalLexicon.shared.recordBatch([special])
+            let label = receipt.progress.hud
+            let width = (label as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:15,weight:.medium)]).width
+            precondition(width <= 146 && !label.contains(special.target) && !label.contains(special.source))
+            precondition(progressText() == (n == 3 ? "暂无待学词" : "1 条 \(n)/3"))
+        }
+        learnEvent = "已学会 1 条纠错"
+        let learningPage = settingsPage(vocabularyRows())
+        let grid = learningPage.subviews.compactMap { $0 as? NSGridView }.first!
+        let size = grid.fittingSize
+        precondition(size.width > 0 && size.width <= 580 && size.height > 0 && size.height <= 456)
+        print("PASS populated learning grid fits the settings page",Int(size.width),Int(size.height))
+        let list = vocabularyRows().first { $0.0 == "已经学会" }!.1.first as! NSPopUpButton
+        let active = list.itemArray.first { $0.title == "益菌 → 义军（按语境）" }!
+        removeLearned(active)
+        precondition(PersonalLexicon.shared.active.isEmpty)
+        toggleLearning()
+        precondition(!learning.enabled && progressText() == nil)
+        print("PASS vocabulary tab, private progress 1/3 and 2/3, HUD width, contextual badge, removal and disable")
         let entry = TermEdit(source:"蓝皮",target:"蓝瓶")
         for _ in 0..<3 { _ = PersonalLexicon.shared.record(entry,session:UUID()) }
         invalidateMenu()
@@ -372,11 +422,11 @@ s+=r'''
         }
         startSession(.keyboard)
         startSession(.remote)
-        handleTranscriptionResult(.success("旧"),seq:1,elapsed:Elapsed(),snapshot:config, target:.verified, checkedContext: FocusGate.context)
+        handleTranscriptionResult(.success("旧"),seq:1,elapsed:Elapsed(),snapshot:config, target:.verified, plan:PasteHelper.Plan(), checkedContext: FocusGate.context)
         precondition(PasteHelper.calls == 0 && recent.unsent == nil)
         recording = nil
         turn.targetPID = 33
-        handleTranscriptionResult(.success("未送出"),seq:2,elapsed:Elapsed(),snapshot:config, target:.verified, checkedContext: FocusGate.context)
+        handleTranscriptionResult(.success("未送出"),seq:2,elapsed:Elapsed(),snapshot:config, target:.verified, plan:PasteHelper.Plan(), checkedContext: FocusGate.context)
         precondition(PasteHelper.calls == 0 && recent.unsent == "未送出")
         precondition(PasteHelper.fallbacks == ["未送出"] && statusLine == "已复制，请按 ⌘V")
         precondition(testMenu.items[0].title == "文字没能自动填进去")
@@ -389,7 +439,7 @@ s+=r'''
         precondition(PasteHelper.calls == 0 && recent.unsent == "焦点失效" && PasteHelper.fallbacks.count == 1 && statusLine.contains("菜单"))
         startSession(.keyboard)
         recording = nil
-        handleTranscriptionResult(.success("当前"),seq:4,elapsed:Elapsed(),snapshot:config, target:.verified, checkedContext: FocusGate.context)
+        handleTranscriptionResult(.success("当前"),seq:4,elapsed:Elapsed(),snapshot:config, target:.verified, plan:PasteHelper.Plan(), checkedContext: FocusGate.context)
         precondition(PasteHelper.calls == 1 && statusLine.contains("ms"))
 
 '''
@@ -397,7 +447,7 @@ s+=r'''
         startSession(.keyboard)
         recording = nil
         turn.incompleteAudio = true
-        handleTranscriptionResult(.success("本地"),seq:5,elapsed:Elapsed(),snapshot:config,local:true, target:.verified, checkedContext: FocusGate.context)
+        handleTranscriptionResult(.success("本地"),seq:5,elapsed:Elapsed(),snapshot:config,local:true, target:.verified, plan:PasteHelper.Plan(), checkedContext: FocusGate.context)
         precondition(statusLine.contains("可能不完整"))
         precondition(PasteHelper.calls == 2 && nativeTimes.samples.count == 1 && cloudTimes.samples.count == 1)
         precondition(diagnostics.counts[.sent] == 2)
@@ -461,8 +511,8 @@ s+=r'''
         copyRecent(copyPrevious)
         precondition(PasteHelper.copies == ["未处理的前一句"] && recording == .remote)
         recording = nil
-        handleTranscriptionResult(.success("本轮提交"), seq: next, elapsed: Elapsed(), snapshot: config, target:.verified, checkedContext: FocusGate.context)
-        handleTranscriptionResult(.success("重复回调"), seq: next, elapsed: Elapsed(), snapshot: config, target:.verified, checkedContext: FocusGate.context)
+        handleTranscriptionResult(.success("本轮提交"), seq: next, elapsed: Elapsed(), snapshot: config, target:.verified, plan:PasteHelper.Plan(), checkedContext: FocusGate.context)
+        handleTranscriptionResult(.success("重复回调"), seq: next, elapsed: Elapsed(), snapshot: config, target:.verified, plan:PasteHelper.Plan(), checkedContext: FocusGate.context)
         precondition(PasteHelper.calls == posted + 1)
         startSession(.remote)
         recording = nil
@@ -473,7 +523,7 @@ s+=r'''
         let copyActive = testMenu.items.first { $0.title == "复制刚才说的原话" }!
         copyRecent(copyActive)
         precondition(pending == nil && PasteHelper.copies.last == "修饰之前")
-        handleTranscriptionResult(.success("修饰之后"), seq: id, elapsed: Elapsed(), snapshot: config, target:.verified, checkedContext: FocusGate.context)
+        handleTranscriptionResult(.success("修饰之后"), seq: id, elapsed: Elapsed(), snapshot: config, target:.verified, plan:PasteHelper.Plan(), checkedContext: FocusGate.context)
         precondition(PasteHelper.calls == posted + 1)
         startSession(.remote)
         recording = nil
@@ -518,9 +568,11 @@ for (old,expected) in [("apple",LocalChoice.apple),("sense",.sense),("cloud",.au
 print("PASS legacy Apple and enhanced choices survive route changes, fresh install defaults to automatic")
 '''
 s += "\n" + (TESTS / "DesktopInputFixture.swift").read_text() + "\n"
+s += (TESTS / "LearningPanel.swift").read_text() + "\n"
 s += r'''
 let delegate = AppDelegate()
 try delegate.smoke()
+try AppDelegate().exerciseLearningPanel()
 let fallbackCheck = AppDelegate()
 try await fallbackCheck.exerciseFallback()
 let turnCheck = AppDelegate()
@@ -548,12 +600,27 @@ s += (SRC.parent / "tests/OptionToggleFixture.swift").read_text()
 s += "\nlet keyboardCheck = AppDelegate()\nkeyboardCheck.exerciseOptionMode()\n"
 with tempfile.TemporaryDirectory() as tmp:
  p=Path(tmp)
- files=['main.swift','Product.swift','Correction.swift','Study.swift']+['LiveMicrophone.swift','LiveSpeech.swift','SpeechPass.swift']
+ files=['main.swift','Product.swift','Correction.swift','LearningEdits.swift','Study.swift']+['LiveMicrophone.swift','LiveSpeech.swift','SpeechPass.swift']
  for f in files:
     code=s if f=='main.swift' else module(Path(f).stem)
     code=code.replace('UserDefaults.standard','Prefs.standard')
+    if f=="Study.swift":
+        code=code.replace("NSPasteboard.general.changeCount", "PasteHelper.generation")
+        assert "NSPasteboard" not in code
+        setter = 'AXUIElementSetAttributeValue(field, "AXSelectedText" as CFString, text as CFString) == .success'
+        assert code.count(setter) == 1
+        code = code.replace(setter, 'FocusGate.insert(text)')
+        assert 'AXUIElementSetAttributeValue(' not in code
+        code += """
+extension DirectInsertion {
+    static func fixture(_ pid:pid_t) -> DirectInsertion {
+        DirectInsertion(AXUIElementCreateApplication(getpid()),pid:pid)
+    }
+}
+"""
     (p/f).write_text(code)
- sp.run(['swiftc','-swift-version','6','-warnings-as-errors',*files,'-o','smoke'],cwd=p,check=True)
+ flags = ['-D','QV_SENSE_REUSE'] if os.environ.get('QV_TEST_REUSE') == '1' else []
+ sp.run(['swiftc','-swift-version','6','-warnings-as-errors',*flags,*files,'-o','smoke'],cwd=p,check=True)
  import sys
  if '--check' not in sys.argv:
     render = "--render" in sys.argv

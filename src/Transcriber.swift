@@ -189,12 +189,19 @@ final class Transcriber: Sendable {
         let json = try await request(req, url: url, stage: "ASR", budget: events.asrBudget)
         guard let raw = json["text"] as? String else { throw failure(4, "返回格式异常") }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recognizedAt = DispatchTime.now().uptimeNanoseconds
         let vocab = VocabStore.load()
         let cleaned = vocab.applyDirectReplacements(text)
-        let polish = config.mode.needsPolish(cleaned, url: url)
+        let polish = config.mode.needsPolish(cleaned, url: url) && !SpeechEdits.preserveWording(text)
+        if polish, config.mode == .adaptive, text == cleaned,
+            let resolved = LocalCleanup.resolvedLocally(text, url: url)
+        {
+            try await events.accept(text, recognizedAt: recognizedAt)
+            return vocab.applyDirectReplacements(resolved)
+        }
         let budget = polish ? config.polishBudget(characters: text.count) : nil
-        try await events.accept(text, polish: polish && budget != nil)
-        // Preserve routing on the original vocabulary result. Only edit the final output.
+        try await events.accept(text, polish: polish && budget != nil, recognizedAt: recognizedAt)
+        // When chat is skipped or fails, preserve the original and apply vocabulary once to the final edit.
         func fallback() -> String {
             let local = LocalCleanup.apply(text, mode: config.mode)
             return local == text ? cleaned : vocab.applyDirectReplacements(local)

@@ -24,7 +24,7 @@ final class TurnState {
     var defaultChanged = false
     var micDisconnected = false
     var processingLocally = false
-    var lastOriginalTime: Int?
+    var phases: TurnPhases?
     var originalUnits: Int?
     var activeKey: Int?
     var keyReleaseCheck: Task<Void, Never>?
@@ -38,7 +38,6 @@ final class TurnState {
         cancelPrevious()
         if keepPrevious { previousRequest = pending } else { pending?.cancel() }
         invalidate()
-        lastOriginalTime = nil
         originalUnits = nil
         incompleteAudio = false
         micUID = nil
@@ -74,6 +73,7 @@ final class TurnState {
 
     func invalidate() {
         id += 1
+        phases = nil
         deviceTurn = nil
         deviceSource = nil
         interruption = nil
@@ -104,6 +104,7 @@ extension AppDelegate {
     func cancelPending() {
         pending?.cancel()
         pending = nil
+        turn.phases = nil
     }
 
     func startSession(_ source: InputSource) {
@@ -166,6 +167,7 @@ extension AppDelegate {
     }
 
     func stopAll() {
+        SenseWorker.releaseModel()
         learning.stop()
         // Invalidate callbacks before abortStream can synchronously call onVoiceFinish.
         turn.invalidate()

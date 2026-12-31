@@ -18,15 +18,19 @@ func checkSetupGuide() throws {
     prefs.set(false, forKey: OptionTap.preference)
     precondition(!SetupGuide.shouldOffer(in: dir))
     prefs.resetSetupFixture()
+    SetupGuide.markPending()
     let app = AppDelegate()
+    app.offerSetup = true
     app.sensePresent = false
     PermissionFixture.mic = .notDetermined
     PermissionFixture.trusted = false
     app.secureInput = true
     app.openSetupGuide()
-    precondition(app.guide == nil)
+    precondition(app.guide == nil && app.setupRetry != nil)
+    precondition(prefs.object(forKey: LocalChoice.key) != nil && SetupGuide.shouldOffer(in: dir))
     app.secureInput = false
     app.openSetupGuide()
+    precondition(!app.offerSetup && app.setupRetry == nil && !SetupGuide.shouldOffer(in: dir))
     let guide = app.guide!
     app.openSetupGuide()
     precondition(app.guide === guide && prefs.bool(forKey: SetupGuide.seenKey))
@@ -72,13 +76,25 @@ func checkSetupGuide() throws {
     app.localInstalled = false
     app.engine = .sense
     app.sensePresent = true
+    app.modelPending = true
+    expect("校验增强包中")
+    precondition(!fields(view).contains("已用增强包"))
+    app.modelPending = false
+    app.verifyingModel = true
+    expect("校验增强包中")
+    app.verifyingModel = false
+    app.sensePresent = false
+    expect("修复增强包")
+    app.sensePresent = true
     expect("无需另装")
+    print("PASS pending guide survives migration, legacy suppression, checking and damaged pack not ready")
     app.engine = .cloud
     expect("联网识别")
     precondition(PermissionFixture.asks == 0 && PasteHelper.calls == 0 && !app.isRecording)
     guide.window.close()
     precondition(app.guide == nil)
     prefs.resetSetupFixture()
+    SetupGuide.markPending()
     prefs.set(true, forKey: SetupGuide.seenKey)
     precondition(!SetupGuide.shouldOffer(in: dir))
     prefs.resetSetupFixture()

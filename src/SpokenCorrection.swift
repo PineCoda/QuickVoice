@@ -37,8 +37,10 @@ enum SpokenCorrection {
         return try! NSRegularExpression(
             pattern: anchor + clock + restart + "(?=" + clock + pause + tail + ")")
     }()
-    private static let reportedClock = try! NSRegularExpression(
-        pattern: #"说的|写的|以为|转述|据说|提到|记成|说明了|原定|另一|分钟后|也错"#)
+    private static let reported = try! NSRegularExpression(
+        pattern:
+            #"(?<!我)(?:说的|写的)|以为|转述|据说|提到|记成|说明了|原定|另(?:外)?一|(?:不对|说错了)[，,。 \t]{0,4}[^，,。！？]{0,8}分钟后|也错|(?:开会|出发|见面|发布|交付)的是"#
+    )
 
     private struct Pair {
         let pattern: NSRegularExpression
@@ -129,11 +131,12 @@ enum SpokenCorrection {
 
     private static func single(_ text: String) -> String {
         let range = NSRange(location: 0, length: text.utf16.count)
-        guard guards.firstMatch(in: text, range: range) == nil else { return text }
+        guard guards.firstMatch(in: text, range: range) == nil,
+            reported.firstMatch(in: text, range: range) == nil
+        else { return text }
         if text.contains("。"), let match = clockRestart.firstMatch(in: text, range: range),
             let span = Range(match.range, in: text), let keep = Range(match.range(at: 1), in: text)
         {
-            guard reportedClock.firstMatch(in: text, range: range) == nil else { return text }
             let anchor = String(text[keep])
             let newTime = NSRange(span.upperBound..., in: text)
             let omitPeriod =

@@ -99,7 +99,11 @@ final class PackHTTP: URLProtocol, @unchecked Sendable {
             requests
                 == (mode == "offline"
                     ? [] : mode == "reuse" ? ["runtime.tar.bz2"] : ["runtime.tar.bz2", "model.int8.onnx"]))
+        let cold = SenseRuntime(base: runtime.base, contents: runtime.contents)
+        precondition(cold.pending && cold.available)
         let root = try runtime.verifiedRoot()
+        let coldRoot = try cold.verifiedRoot()
+        precondition(root == coldRoot && !cold.pending && cold.available)
         let model = try SenseModel.shared.verifiedFile()
         let raw = FileHandle.standardInput.readDataToEndOfFile()
         var pcm = [Int16](repeating: 0, count: raw.count / 2)
@@ -121,7 +125,7 @@ final class PackHTTP: URLProtocol, @unchecked Sendable {
             _ = try fresh.verifiedRoot()
             fatalError("corrupt first use")
         } catch SenseModel.Failure.missing {}
-        precondition(!fresh.available)
+        precondition(!fresh.available && !fresh.pending)
         try await runtime.install(from: pack.appendingPathComponent("runtime.tar.bz2")) { _ in }
         let reused = try SenseModel.shared.verifiedFile()
         precondition(reused == model)

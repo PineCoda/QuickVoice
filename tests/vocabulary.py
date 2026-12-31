@@ -1,6 +1,7 @@
 """Offline hot-path measurement and correctness tests for the per-file vocabulary cache."""
 import subprocess, tempfile
 from pathlib import Path
+from fixtures import build_tag
 tests = Path(__file__).resolve().parent
 def run(file, name):
     code = (file.parent / "Vocabulary.swift").read_text()
@@ -48,4 +49,4 @@ print("PASS redirected vocabulary and learning directory rejected")
             extras.append(part)
         subprocess.run(["swiftc","-O","-swift-version","6","-warnings-as-errors","main.swift",*extras,"-o","check"],check=True,cwd=tmp)
         subprocess.run(["./check",name],check=True,cwd=tmp)
-run(tests.parent/'src/main.swift','2.5.18')
+run(tests.parent/'src/main.swift',build_tag())

@@ -42,6 +42,10 @@ extension FloatingHUD {
         try! image.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "check.png"))
     }
 
+    func verifyHeldHint() {
+        updateShortcut(TimeInterval(OptionTap.recordingLimit))
+        precondition(!shortcut.isHidden && shortcut.stringValue.contains("Esc") && !shortcut.stringValue.contains("秒后"))
+    }
     func verifyHint(_ active: Bool) {
         precondition(shortcut.isHidden == !active)
         guard active else { return }
@@ -239,6 +243,9 @@ extension AppDelegate {
         fake.queueLost = true
         microphoneFailed()
         fake.queueLost = false
+        finishOptionRecording(seq: sessionSeq, timeoutAt: optionDeadline!)
+        precondition(fake.submissions == 0 && tappingToRecord && optionTimer == nil)
+        hud.verifyHeldHint()
         let stops = fake.stops
         checkMicrophone(available: false, currentDefault: nil)
         precondition(fake.stops == stops && !fake.isCapturing && tappingToRecord && fake.submissions == 0)
@@ -257,15 +264,25 @@ extension AppDelegate {
         precondition(!turn.micDisconnected && !turn.incompleteAudio && fake.isCapturing)
         checkMicrophone(available: false, currentDefault: nil)
         precondition(turn.micDisconnected && !fake.isCapturing && fake.submissions == 1)
+        finishOptionRecording(seq: sessionSeq, timeoutAt: optionDeadline!)
+        precondition(fake.submissions == 1 && tappingToRecord && optionTimer == nil)
         cancelOptionRecording(oldCancel)
         stopOptionRecording(oldStop)
-        finishOptionRecording(seq: first, now: optionDeadline!)
+        finishOptionRecording(seq: first, timeoutAt: optionDeadline!)
         precondition(tappingToRecord && fake.submissions == 1)
         key(53, type: .keyDown)
         key(53, type: .keyUp)
         precondition(!isRecording && !fake.isCapturing && fake.submissions == 1)
         tap()
-        finishOptionRecording(seq: sessionSeq, now: optionDeadline!)
+        fake.incomplete = true
+        finishOptionRecording(seq: sessionSeq, timeoutAt: optionDeadline!)
+        precondition(fake.submissions == 1 && tappingToRecord && turn.micDisconnected && !fake.isCapturing)
+        fake.incomplete = false
+        discardOptionRecording(seq: sessionSeq)
+        precondition(!isRecording && fake.submissions == 1)
+        print("PASS disconnect, timer race and late audio fault require explicit stop, Esc still cancels")
+        tap()
+        finishOptionRecording(seq: sessionSeq, timeoutAt: optionDeadline!)
         precondition(!isRecording && !fake.isCapturing && fake.submissions == 2 && optionTimer == nil)
         precondition(optionCooldown! > .now + .seconds(1))
         tap()

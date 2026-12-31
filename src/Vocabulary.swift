@@ -15,8 +15,12 @@ struct VocabStore: Sendable {
     private var compiled: NSRegularExpression?
     private var personalNames = [String]()
     private var manualKeys = Set<String>()
-    func manualConflict(_ pair: TermEdit) -> Bool { manualKeys.contains(pair.key) }
-    private var builtInKeys = Set<String>()
+    private var manualSources = Set<String>()
+    func manualConflict(_ pair: TermEdit) -> Bool {
+        manualKeys.contains(pair.key) || manualSources.contains(pair.target.lowercased())
+    }
+    private var protectedKeys = Set<String>()
+    private var contexts = [String: CorrectionContext]()
     // Include query strings and email tags where a word need not touch a path separator.
     private static let technicalToken = try! NSRegularExpression(
         pattern: #"(?:^|[\s，。；！？、（）“”])([^\s，。；！？、（）“”]*[/\\@][^\s，。；！？、（）“”]*)"#)
@@ -68,11 +72,29 @@ struct VocabStore: Sendable {
         try file.close()
     }
 
-    static func load() -> VocabStore {
-        guard let file = try? openVocabulary() else { return fromText("") }
-        defer { try? file.close() }
-        guard let data = try? file.read(upToCount: 1_048_577), data.count <= 1_048_576 else { return fromText("") }
-        return fromText(String(data: data, encoding: .utf8) ?? "")
+    static func load() -> VocabStore { checked() ?? fromText("") }
+
+    // Recognition can still use built-in rules when the file is damaged. A new
+    // learned rule needs a successful conflict check, even for an empty file.
+    static func checked() -> VocabStore? {
+        do {
+            let file = try openVocabulary()
+            defer { try? file.close() }
+            let data = try file.read(upToCount: 1_048_577) ?? Data()
+            guard data.count <= 1_048_576, let text = String(data: data, encoding: .utf8) else { return nil }
+            return fromText(text)
+        } catch { return nil }
+    }
+
+    static func confirm(source: String, target: String) -> LearningIssue? {
+        guard source.utf16.count <= 24, target.utf16.count <= 24 else { return .rule }
+        guard !TermEdit.sensitive(source), !TermEdit.sensitive(target) else { return .privacy }
+        let pair = TermEdit(source: source, target: target)
+        guard pair.valid else { return .rule }
+        return PersonalLexicon.shared.confirm(pair) {
+            guard let vocab = checked() else { return .unreadable }
+            return vocab.manualConflict(pair) ? .dictionary : nil
+        }
     }
 
     static func fromText(_ text: String, learned: [TermEdit] = PersonalLexicon.shared.active) -> VocabStore {
@@ -106,9 +128,12 @@ struct VocabStore: Sendable {
                 Rule(wrong: from, right: to, isASCII: from.allSatisfy(\.isASCII), builtIn: builtIn))
         }
         // Manual corrections win. Learned pairs are applied locally, never serialized as hints.
+        store.manualSources = taken
         store.manualKeys = taken.union(spelling.keys)
-        for entry in learned where entry.canPromote && spelling[entry.key] == nil {
+        for entry in learned where entry.canPromote && !store.manualConflict(entry) {
             add(entry.source, entry.target)
+            store.protectedKeys.insert(entry.key)
+            store.contexts[entry.key] = entry.context
         }
         for group in AITerms.groups {
             let preferred = spelling[group[0].lowercased()] ?? group[0]
@@ -127,8 +152,8 @@ struct VocabStore: Sendable {
         for rule in replacements {
             let escaped = NSRegularExpression.escapedPattern(for: rule.wrong)
             var pattern = rule.isASCII ? "(?<![A-Za-z0-9_])\(escaped)(?![A-Za-z0-9_]|\\.[0-9])" : escaped
-            if rule.builtIn {
-                builtInKeys.insert(rule.wrong.lowercased())
+            if rule.builtIn || protectedKeys.contains(rule.wrong.lowercased()) {
+                protectedKeys.insert(rule.wrong.lowercased())
                 pattern = #"(?<![./\\@-])"# + pattern + #"(?![/\\@-]|\.[A-Za-z0-9])"#
             }
             patterns.append(pattern)
@@ -162,7 +187,13 @@ struct VocabStore: Sendable {
             let key = matched.lowercased()
             while next < technical.count && NSMaxRange(technical[next].range) <= m.range.location { next += 1 }
             let protected = next < technical.count && technical[next].range(at: 1).location < NSMaxRange(m.range)
-            result += protected && builtInKeys.contains(key) ? matched : (lookup[key] ?? matched)
+            let replacement = lookup[key] ?? matched
+            if let context = contexts[key] {
+                result +=
+                    !protected && context.permits(in: ns, range: m.range, target: replacement) ? replacement : matched
+            } else {
+                result += protected && protectedKeys.contains(key) ? matched : replacement
+            }
             cursor = m.range.location + m.range.length
         }
         if cursor < ns.length {
@@ -176,7 +207,9 @@ struct VocabStore: Sendable {
     func localHints(learned: [TermEdit]) -> [String] {
         var seen = Set<String>()
         var result = [String]()
-        let user = Array(learned.suffix(8).reversed().map(\.target)) + Array(personalNames.prefix(24))
+        // Context cannot be checked by the system recognizer before there is text.
+        let recent = learned.lazy.reversed().filter { $0.context == nil && !manualConflict($0) }
+        let user = Array(recent.prefix(8).map(\.target)) + Array(personalNames.prefix(24))
         for word in user + AITerms.hints {
             guard word.count <= 48, !TermEdit.sensitive(word), seen.insert(word.lowercased()).inserted else { continue }
             result.append(word)

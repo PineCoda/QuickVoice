@@ -117,7 +117,8 @@ final class SenseModel: Sendable {
         defer { try? input.close() }
         var sha = SHA256()
         var size: Int64 = 0
-        while let data = try input.read(upToCount: 1_048_576), !data.isEmpty {
+        // Drain Foundation's temporary objects per chunk, also on detached workers.
+        while let data = try autoreleasepool(invoking: { try input.read(upToCount: 1_048_576) }), !data.isEmpty {
             try Task.checkCancellation()
             size += Int64(data.count)
             if size > length { return false }

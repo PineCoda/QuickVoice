@@ -75,6 +75,59 @@ body='import Foundation\n'+body+r'''
         session.receive(Data(repeating:0,count:720))
         session.finish(interrupted:false)
         precondition(output.last!.1 && output.last!.0.isEmpty)
+        // 45 seconds of active audio is not a loss of signal. Never submit on a timer.
+        let timerClock = Clock()
+        let long = RemoteStream(now: { timerClock.instant })
+        var notices=[RemoteStream.Notice]()
+        var finishes=[(Int,Bool)]()
+        long.onNotice={ notices.append($0) }
+        long.onFinish={pcm,bad,_,_ in finishes.append((pcm.count,bad))}
+        long.begin()
+        let ticket=long.generation
+        for t in stride(from:0,through:290,by:10) {
+            timerClock.instant=UInt64(t)*1_000_000_000
+            long.receive(first)
+            precondition(long.checkDeadline(ticket:ticket) != nil && finishes.isEmpty)
+        }
+        precondition(notices==[.nearLimit] && long.audioMs==960)
+        timerClock.instant=300_000_000_000
+        precondition(long.checkDeadline(ticket:ticket)==45_000_000_000)
+        long.receive(first)
+        precondition(notices==[.nearLimit,.incomplete] && finishes.isEmpty && long.packets==30)
+        long.released()
+        long.expire(ticket:ticket)
+        precondition(finishes.count==1 && finishes[0].0==a.count*30 && !finishes[0].1)
+        long.begin()
+        long.receive(first)
+        timerClock.instant+=45_000_000_000
+        precondition(long.checkDeadline(ticket:ticket)==nil && long.isStreaming)
+        precondition(long.checkDeadline(ticket:long.generation)==45_000_000_000 && finishes.count==1)
+        timerClock.instant+=45_000_000_000
+        precondition(long.checkDeadline(ticket:long.generation)==nil && finishes.count==2 && finishes.last!.1)
+        long.begin()
+        timerClock.instant+=45_000_000_000
+        precondition(long.checkDeadline(ticket:long.generation)==nil && finishes.last!.1 && !long.isStreaming)
+        long.begin()
+        long.receive(first)
+        long.finish(interrupted:false)
+        precondition(finishes.last!.1 && finishes.last!.0==0)
+        for timerFirst in [true,false] {
+            for offset:UInt64 in [89_999_999_999,90_000_000_000,90_000_000_001] {
+                let start=timerClock.instant
+                let previousCount=finishes.count
+                long.begin()
+                long.receive(first)
+                timerClock.instant=start+45_000_000_000
+                if timerFirst { _=long.checkDeadline(ticket:long.generation) }
+                timerClock.instant=start+offset
+                if timerFirst { _=long.checkDeadline(ticket:long.generation) }
+                long.released()
+                long.expire(ticket:long.generation)
+                precondition(finishes.count==previousCount+1 && finishes.last!.1 == (offset>=90_000_000_000))
+            }
+        }
+        print("PASS release and timer orders at confirmation deadline ±1 ns")
+        print("PASS active long stream, frozen prefix, real release only, expiry, missing audio, stale clock")
         let silent=[Int16](repeating:0,count:16000)
         let loud=[Int16](repeating:13000,count:16000)
         let soft=[Int16](repeating:18,count:6400)
@@ -195,6 +248,57 @@ body='import Foundation\n'+body+r'''
             precondition(completed == 1 && s.firstLateMs == 90 && s.latePackets == 5)
         }
         print("PASS 160 ms backlog, first tail at 90 ms and all five 32 ms packets retained")
+        // A stable run of packets lets us measure both a stream deficit and a recent stall.
+        // Compare the actual unbroken decoder output, not just the count or the stop receipt.
+        let cases: [(Int, Int, [Int], Int)] = [
+            (0, 32, [], 60), (0, 32, [32], 80), (0, 32, [47], 95), (0, 32, [48], 112),
+            (15, 32, [60], 60), (16, 32, [76], 76),
+            (28, 32, [65, 79], 143), (18, 20, [72, 85, 98], 146),
+            (3, 32, [51, 104, 116], 180), (95, 32, [120, 132, 152], 180),
+            (150, 32, [121, 133, 148, 161, 172, 180, 181], 180),
+        ]
+        for (lag, packetMS, arrivals, endMS) in cases {
+            for cloud in [false, true] {
+                for timerFirst in [true, false] {
+                    let end = cloud ? endMS : 60
+                    let admitted = arrivals.filter { $0 < end }
+                    let run = RemoteStream(now:{clock.instant})
+                    let packet = first.prefix(packetMS * 8)
+                    var ref = ADPCMDecoder.StreamDecoder()
+                    var expected = [Int16]()
+                    var result: [Int16]?
+                    run.onFinish = { pcm, failed, _, _ in
+                        precondition(result == nil && !failed)
+                        result = pcm
+                    }
+                    run.begin()
+                    run.extendCloudTail = cloud
+                    for _ in 0..<60 {
+                        run.receive(packet)
+                        expected += ref.decode(packet)
+                        clock.instant += UInt64(packetMS) * 1_000_000
+                    }
+                    clock.instant += UInt64(lag) * 1_000_000
+                    let start = clock.instant
+                    run.released()
+                    for offset in 0...182 {
+                        clock.instant = start + UInt64(offset) * 1_000_000
+                        if timerFirst && (cloud || offset >= 60) { run.expire(ticket:run.generation) }
+                        if arrivals.contains(offset) {
+                            if admitted.contains(offset) { expected += ref.decode(packet) }
+                            run.receive(packet)
+                        }
+                        if !timerFirst && (cloud || offset >= 60) { run.expire(ticket:run.generation) }
+                        if (result != nil) != (offset >= end) {
+                            print("FAIL drain", lag, packetMS, offset, "expected",end,cloud,timerFirst)
+                            exit(1)
+                        }
+                    }
+                    precondition(result == expected && run.latePackets == admitted.count)
+                }
+            }
+        }
+        print("PASS established packet cadence, residual stall, delayed burst, 180 ms cap and local controls")
         // Cloud turns retain bursts but do not extend ordinary, idle or local turns.
         for arrivals in [[], [5], [55, 90, 130, 170, 179], [57, 100, 147]] as [[Int]] {
             let s=RemoteStream(now:{clock.instant})

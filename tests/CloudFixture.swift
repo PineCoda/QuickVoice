@@ -24,7 +24,7 @@ func observeMultipart(_ body: Data) {
     state.withLock { v in
         v.bytes = body.count
         v.publicHint = body.range(of: Data("Claude Code".utf8)) != nil
-        v.privateHint = body.range(of: Data("甲词".utf8)) != nil
+        v.privateHint = ["甲词", "义军", "益菌", "岳家军", "叶家军"].contains { body.range(of: Data($0.utf8)) != nil }
         v.prompt = body.range(of: Data(#"name="prompt""#.utf8)) != nil
     }
 }

@@ -17,6 +17,35 @@ final class MiRemoteATVV: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     private var suppressBounceUntil: UInt64 = 0
     private var link: UInt64 = 0
     private let stream = RemoteStream()
+    private enum Command {
+        case query
+        case open(UInt64)
+        case close
+    }
+    private var outstanding: [Command] = []
+    private var tracked = true
+    var onNotice: ((RemoteStream.Notice) -> Void)? {
+        get { stream.onNotice }
+        set { stream.onNotice = newValue }
+    }
+    func holdPrefix() { stream.holdPrefix() }
+
+    // Responses share one TX characteristic. Attribute both success and failure
+    // in issue order, scoped to this connection. Never guess after a missing ACK.
+    private func send(_ command: Command, to p: CBPeripheral, via tx: CBCharacteristic) {
+        if outstanding.count >= 32 {
+            tracked = false
+            outstanding.removeAll()
+        }
+        if tracked { outstanding.append(command) }
+        let data: Data
+        switch command {
+        case .query: data = Data([0x0A, 0x00, 0x04, 0x00, 0x03])
+        case .open: data = Data([0x0C, 0x00, 0x02])
+        case .close: data = Data([0x0D])
+        }
+        p.writeValue(data, for: tx, type: .withResponse)
+    }
     var isStreaming: Bool { stream.isStreaming }
     func protectCloudTail() { stream.extendCloudTail = true }
     var packetCount: Int { stream.packets }
@@ -55,6 +84,8 @@ final class MiRemoteATVV: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
         txChar = nil
         rxChar = nil
         ctlChar = nil
+        outstanding.removeAll()
+        tracked = true
         queried = false
         suppressBounceUntil = 0
         stream.finish(interrupted: true)
@@ -94,7 +125,7 @@ final class MiRemoteATVV: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     func abortStream() {
         guard isStreaming else { return }
         if !stream.isDraining, let p = peripheral, p.state == .connected, let tx = txChar {
-            p.writeValue(Data([0x0D]), for: tx, type: .withResponse)
+            self.send(.close, to: p, via: tx)
         }
         stream.finish(interrupted: true)
     }
@@ -185,20 +216,30 @@ final class MiRemoteATVV: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
             else { return }
             self.queried = true
             // Preserve the negotiated 0.4 wire format of the installed version.
-            p.writeValue(Data([0x0A, 0x00, 0x04, 0x00, 0x03]), for: tx, type: .withResponse)
+            self.send(.query, to: p, via: tx)
         }
     }
 
     nonisolated func peripheral(
         _ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?
     ) {
-        guard error != nil else { return }
+        let failed = error != nil
         nonisolated(unsafe) let p = peripheral
         nonisolated(unsafe) let c = characteristic
         MainActor.assumeIsolated {
-            guard p === self.peripheral, c === self.txChar else { return }
-            if self.isStreaming { self.stream.finish(interrupted: true) }
-            if !self.isConnected { self.lost(p) }
+            guard p === self.peripheral, c === self.txChar, !self.outstanding.isEmpty else { return }
+            let command = self.outstanding.removeFirst()
+            guard failed else { return }
+            switch command {
+            case .query:
+                if !self.isConnected { self.lost(p) }
+            case .open(let ticket):
+                guard ticket == self.stream.generation, self.isStreaming, !self.finishing,
+                    self.packetCount == 0
+                else { return }
+                self.stream.finish(interrupted: true)
+            case .close: break
+            }
         }
     }
 
@@ -234,21 +275,21 @@ final class MiRemoteATVV: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
                     self.stream.finish(interrupted: false)
                 }
                 if now < self.suppressBounceUntil {
-                    p.writeValue(Data([0x0D]), for: tx, type: .withResponse)
+                    self.send(.close, to: p, via: tx)
                     return
                 }
                 guard !self.isStreaming else { return }
                 guard self.canStart?() == true else {
-                    p.writeValue(Data([0x0D]), for: tx, type: .withResponse)
+                    self.send(.close, to: p, via: tx)
                     return
                 }
                 self.stream.begin()
-                if op == 0x08 { p.writeValue(Data([0x0C, 0x00, 0x02]), for: tx, type: .withResponse) }
+                if op == 0x08 { self.send(.open(self.stream.generation), to: p, via: tx) }
                 self.onVoiceStart?()
             case 0x00:
                 guard self.stream.isStreaming, !self.stream.isDraining else { return }
                 self.stream.released()
-                self.onRelease?()
+                if self.stream.isDraining { self.onRelease?() }
             case 0x0F: self.stream.finish(interrupted: true)
             default: break
             }

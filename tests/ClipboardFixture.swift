@@ -12,18 +12,31 @@ private final class Board {
     var pasteboardItems: [BoardItem]? = []
     var types: [PasteboardType]? { pasteboardItems?.flatMap(\.types) }
     var changeCount = 0
+    // As on a private AppKit board, the first write fills a cleared generation.
+    private var filling = false
     var failNext = false
+    var failAll = false
+    var afterWrite: (() -> Void)?
+    var onFailure: (() -> Void)?
     @discardableResult
     func clearContents() -> Int {
         pasteboardItems = []
+        filling = true
         changeCount += 1
         return changeCount
     }
     func writeObjects(_ items: [BoardItem]) -> Bool {
         defer { failNext = false }
-        if failNext { return false }
+        if failNext || failAll {
+            onFailure?()
+            return false
+        }
         pasteboardItems = items
-        changeCount += 1
+        if !filling { changeCount += 1 }
+        filling = false
+        let hook = afterWrite
+        afterWrite = nil
+        hook?()
         return true
     }
     func setString(_ value: String, forType type: PasteboardType) -> Bool {
@@ -230,6 +243,72 @@ struct ClipboardFixture {
         precondition(board.writeObjects([a, b]))
         board.failNext = true
         precondition(!post("写入失败") && restored())
+        for recover in [false, true] {
+            for replacement in [[a], [a, hiddenItem]] {
+                precondition(board.writeObjects([a, b]))
+                let start = board.changeCount
+                let plan = PasteHelper.prepare(restoreClipboard: recover, board: board)
+                board.afterWrite = { precondition(board.writeObjects(replacement)) }
+                let result = PasteHelper.commit(
+                    "草稿", plan: plan, board: board, focused: { true },
+                    post: { fatalError("external copy") }, delay: 0.01)
+                let newer = board.changeCount
+                precondition(
+                    !result
+                        && !PasteHelper.copyUnsent(
+                            "草稿", since: start, plan: plan,
+                            restore: recover, allowed: { true })
+                )
+                try await Task.sleep(for: .milliseconds(50))
+                precondition(
+                    board.changeCount == newer && board.pasteboardItems?.map(\.parts) == replacement.map(\.parts))
+            }
+        }
+        for recover in [false, true] {
+            precondition(board.writeObjects([a, b]))
+            let plan = PasteHelper.prepare(restoreClipboard: recover, board: board)
+            board.afterWrite = {
+                let other = BoardItem()
+                other.parts = board.pasteboardItems![0].parts
+                precondition(other.setString("新内容", forType: .string) && board.writeObjects([other]))
+            }
+            let sent = PasteHelper.commit(
+                "口述内容", plan: plan, board: board, focused: { true },
+                post: { fatalError("replayed write ID") }, delay: 0.01)
+            try await Task.sleep(for: .milliseconds(55))
+            precondition(
+                !sent && board.string == "新内容" && PasteHelper.prepare(restoreClipboard: false, board: board) == nil)
+        }
+        print("PASS copied private marker with different text cannot claim a different generation")
+        var warnings = 0
+        var sends = 0
+        PasteHelper.onRestoreFailure = { warnings += 1 }
+        for fault in ["once", "new copy", "twice"] {
+            precondition(board.writeObjects([a, b]))
+            let plan = PasteHelper.prepare(restoreClipboard: true, board: board)
+            precondition(
+                PasteHelper.commit(
+                    "稿件", plan: plan, board: board, focused: { true },
+                    post: { sends += 1 }, delay: 0.01))
+            board.failNext = true
+            board.failAll = fault == "twice"
+            if fault == "new copy" {
+                board.onFailure = {
+                    board.failNext = false
+                    board.onFailure = nil
+                    board.clearContents()
+                    precondition(board.setString("另一份", forType: .string))
+                }
+            }
+            try await Task.sleep(for: .milliseconds(55))
+            board.failAll = false
+            if fault == "once" { precondition(restored() && warnings == 0) }
+            if fault == "new copy" { precondition(board.string == "另一份" && warnings == 0) }
+            if fault == "twice" { precondition(warnings == 1) }
+        }
+        precondition(sends == 3)
+        PasteHelper.onRestoreFailure = nil
+        print("PASS foreign writes before claim, bounded restore, interrupted recovery, no duplicate post")
         let secret = BoardItem()
         precondition(secret.setData(Data(), forType: hidden) && board.writeObjects([secret]))
         precondition(!post("跳过") && board.types!.contains(hidden))

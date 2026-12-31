@@ -104,6 +104,48 @@ enum QVLogger {static func log(_ s:String){}}
         r.centralManager(central,didDisconnectPeripheral:p,error:nil)
         try await Task.sleep(for:.milliseconds(85))
         precondition(!r.isConnected && !r.isStreaming && ended.count==4 && ended[3].1 && ended[3].0==0)
+        let tx=s.characteristics![0]
+        enum Fault:Error {case late}
+        func ack(_ device:CBPeripheral, _ failed:Bool) {
+            r.peripheral(device,didWriteValueFor:tx,error:failed ? Fault.late : nil)
+        }
+        r.reconnect()
+        r.centralManager(central,didConnect:p)
+        r.peripheral(p,didDiscoverServices:nil)
+        r.peripheral(p,didDiscoverCharacteristicsFor:s,error:nil)
+        r.peripheral(p,didUpdateNotificationStateFor:rx,error:nil)
+        control(11)
+        ack(p,false)
+        control(8)
+        ack(p,false)
+        emit(rx,chunk,p)
+        r.abortStream()
+        control(8)
+        emit(rx,chunk,p)
+        emit(rx,chunk,p)
+        ack(old,true)
+        ack(p,true) // A's close error must not cancel B.
+        precondition(r.isStreaming && ended.count==5)
+        ack(p,false)
+        control(0)
+        try await Task.sleep(for:.milliseconds(120))
+        precondition(ended.count==6 && ended[5].0==1280 && !ended[5].1)
+        control(8)
+        ack(old,false)
+        ack(p,true)
+        precondition(!r.isStreaming && ended.count==7 && ended[6].1)
+        control(8)
+        r.abortStream()
+        control(8)
+        ack(p,true) // A's delayed open error before B's first packet.
+        precondition(r.isStreaming)
+        ack(p,false)
+        emit(rx,chunk,p)
+        ack(p,true) // Valid B audio already proves that its MIC_OPEN took effect.
+        control(0)
+        try await Task.sleep(for:.milliseconds(115))
+        precondition(ended.count==9 && ended[8].0==640 && !ended[8].1)
+        print("PASS per-connection open and close ACKs, delayed failures, current failure and packet proof")
         print("PASS simulated ATVV negotiation, events 08/04/00, late frames, no re-open, bounce, raw minimum, wrong device and disconnect")
     }
 }

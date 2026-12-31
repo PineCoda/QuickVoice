@@ -86,6 +86,9 @@ extension AppDelegate {
     }
 
     func privacyReset() {
+        learningForm?.cancel()
+        learnEvent = nil
+        refreshSettings()
         inputPreparation?.cancel()
         inputPreparation = nil
         if let sheet = diagnosticsSheet {
@@ -94,6 +97,8 @@ extension AppDelegate {
         }
         remoteF5.stop()
         diagnostics = InputDiagnostics()
+        nativeTimes = LatencyHistory()
+        cloudTimes = LatencyHistory()
         resetRecent()
         isBindingKey = false
         checkingOption = false

@@ -40,7 +40,7 @@ extension ADPCMDecoder {
                 self.started += 1
                 return self.started == 1
             },
-            onOriginal: { _, _ in
+            onOriginal: { _, _, _ in
                 self.originals += 1
                 return self.allowed
             })

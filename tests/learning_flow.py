@@ -15,9 +15,18 @@ struct Input: Sendable {
     var length = 0
     var focused = true
     var generation = 17
+    var skipCount = 0
+    var skipRange = 0
+    var marked = false
+    var reads = 0
+    var highMark = 0
+    var atCommit = ""
+    var interrupted = false
     var allowed = true
     var missing = 0
     var checks = 0
+    var observe = false
+    var focusSignal: AsyncStream<Void>.Continuation?
     var displaced = false
     var anchored = false
     var selectionSeen = false
@@ -25,9 +34,32 @@ struct Input: Sendable {
 let fixture = Mutex(Input())
 @MainActor enum PasteHelper { static var restoredGeneration: Int? }
 ''')
+# Route the single setter to a local string with UTF-16 caret offsets.
+setter = 'AXUIElementSetAttributeValue(field, "AXSelectedText" as CFString, text as CFString) == .success'
+assert s.count(setter) == 1
+s = s.replace(setter,"""fixture.withLock { state in
+            guard state.focused, state.allowed, state.length == 0 else { return false }
+            state.value = (state.value as NSString).replacingCharacters(
+                in: NSRange(location:state.location, length:state.length), with:text)
+            state.location += text.utf16.count
+            return true
+        }""")
+assert "AXUIElementSetAttributeValue" not in s
 # Keep the learning fixture isolated from live window notifications and AX calls.
 s=s[:s.index("private final class WindowWatch")]+"private struct WindowWatch {}\n"+s[s.index("private actor InsertedRange"):]
 s=s[:s.index('    private func attr(')]+'''    var retryable = false
+    var canRecover: Bool { retryable }
+    func listen(_ events: AsyncStream<Void>.Continuation) -> Bool {
+        fixture.withLock {
+            guard $0.observe else { return false }
+            $0.focusSignal = events
+            return true
+        }
+    }
+    func destination() -> (verified: Bool, direct: DirectInsertion?) {
+        guard stillFocused(), let field else { return (false, nil) }
+        return (true, policy == .terminal ? nil : DirectInsertion(field,pid:pid))
+    }
     func permitsUnconfirmed() -> Bool { false }
     func arm() -> Bool {
         let f = fixture.withLock { state in
@@ -45,12 +77,16 @@ s=s[:s.index('    private func attr(')]+'''    var retryable = false
     }
     private func attr(_ e: AXUIElement, _ key: String) -> Any? {
         precondition(key == "AXNumberOfCharacters")
-        return fixture.withLock { $0.value.utf16.count }
+        return fixture.withLock {
+            if $0.skipCount > 0 { $0.skipCount -= 1; return nil }
+            return $0.value.utf16.count
+        }
     }
     private func caret(_ e: AXUIElement) -> CFRange? {
         fixture.withLock { CFRange(location:$0.location,length:$0.length) }
     }
     func insertionObserved(_ units: Int) -> Bool { false }
+    private func composing(_ e: AXUIElement) -> Bool? { fixture.withLock { $0.marked } }
     private func matches() -> Bool { fixture.withLock { $0.focused && $0.allowed } }
     func stillFocused() -> Bool {
         let f = fixture.withLock { $0 }
@@ -58,22 +94,46 @@ s=s[:s.index('    private func attr(')]+'''    var retryable = false
     }
     private func text(_ e: AXUIElement, range: CFRange) -> String? {
         fixture.withLock {
+            $0.reads += 1
+            $0.highMark = max($0.highMark, range.length)
+            if $0.skipRange > 0 { $0.skipRange -= 1; return nil }
             let str = $0.value as NSString
             guard range.location >= 0 && range.location + range.length <= str.length else { return nil }
             return str.substring(with:NSRange(location:range.location,length:range.length))
         }
     }
 '''+s[s.index('    enum Sample:'):]
+# A scheduling seam only. Keep the actual snapshot, commit checks and disk writes.
+hook = 'let receipt = await reader.commit(ready)'
+assert s.count(hook) == 1
+s = s.replace(hook, '''fixture.withLock { state in
+                    guard !state.interrupted, !state.atCommit.isEmpty else { return }
+                    state.interrupted = true
+                    switch state.atCommit {
+                    case "race": state.skipRange = 1
+                    case "lost": state.focused = false
+                    case "newCopy": state.generation += 1
+                    case "moved", "reverted": state.location -= 2; state.length = 2
+                    default: preconditionFailure()
+                    }
+                }
+                ''' + hook)
 s=s.replace('NSPasteboard.general.changeCount','generationOfFixture()').replace('UserDefaults.standard.bool(forKey: "QVStudyEnabled")','true')
 # At a chosen retry boundary hold the actor until the test has actually
 # interrupted or replaced the target. Preserve production sleeps and guards.
-delay = 'try? await Task.sleep(for: .milliseconds(delay))'
-assert s.count(delay) == 1
-s=s.replace(delay, delay + '\n                await RetryBarrier.pauseIfRequested(delay)')
-for marker, flag in [('anchor = a\n            return .verified','anchored'),
-                     ('if pos.length > 0 { return .verified }','selectionSeen')]:
+loop = 'for delay in recovery.delays {'
+tick = '                    events.yield(())'
+assert s.count(loop) == 1 and s.count(tick) == 1
+s = s.replace(loop, 'for (step, delay) in recovery.delays.enumerated() {')
+s = s.replace(tick, '''                    await waitForEvent("previous focus attempt") {
+                        Task.isCancelled || fixture.withLock { $0.checks >= step + 1 }
+                    }
+                    await RetryBarrier.pauseIfRequested(delay)
+                    if Task.isCancelled { return }
+''' + tick)
+for marker, flag in [('anchor = a\n','anchored'), ('return .selecting\n','selectionSeen')]:
     assert s.count(marker) == 1
-    s=s.replace(marker,marker.replace('return .verified','fixture.withLock { $0.'+flag+' = true }; return .verified'))
+    s = s.replace(marker, 'fixture.withLock { $0.' + flag + ' = true }; ' + marker)
 s+='''
 @MainActor func waitForEvent(_ name: String, _ ready: () -> Bool) async {
     let deadline = ContinuousClock.now.advanced(by: .seconds(3))
@@ -105,10 +165,6 @@ func generationOfFixture() -> Int { fixture.withLock { $0.generation } }
 // immediately during recovery, so keep the mid-retry checks below separate.
 extension CorrectionMonitor {
     var pendingFocus: Task<Bool, Never> { primed! }
-    func finishObservation() async {
-        guard let task else { preconditionFailure("Missing learning task") }
-        await task.value
-    }
     func awaitSample(_ flag: KeyPath<Input, Bool>) async {
         await waitForEvent(String(describing: flag)) { fixture.withLock { $0[keyPath:flag] } }
     }
@@ -125,6 +181,14 @@ extension CorrectionMonitor {
     static func nap(_ ms:Int) async { try? await Task.sleep(for:.milliseconds(ms)) }
     @MainActor static func main() async throws {
         let monitor = CorrectionMonitor()
+        if CommandLine.arguments.contains("--recovery") {
+            await recovery(monitor, CommandLine.arguments.last!)
+            return
+        }
+        if CommandLine.arguments.contains("--sequence") {
+            try await verifySequence(monitor)
+            return
+        }
         fixture.withLock { $0 = Input() }
         monitor.arm(pid:999999, recovery:FocusRecovery(policy:.terminal, valid:{true}, prepare:{}))
         let terminalReady = await monitor.stillFocused()
@@ -192,6 +256,30 @@ extension CorrectionMonitor {
         precondition(!expired && fixture.withLock { $0.checks == 5 })
         monitor.stop()
         print("PASS delayed field, no waiting at submission, interruption, superseded recovery and bounded retry")
+        for interrupt in [false, true] {
+            valid = true
+            fixture.withLock { $0 = Input(missing:8,observe:true) }
+            monitor.arm(pid:999999,recovery:recovery)
+            await waitForEvent("last timed poll") {
+                fixture.withLock { $0.checks == 5 && $0.focusSignal != nil }
+            }
+            valid = !interrupt
+            let pulse = fixture.withLock { state in
+                precondition(state.checks==5)
+                state.missing=0
+                return state.focusSignal
+            }
+            guard let pulse else { fatalError("missing focus subscription") }
+            pulse.yield(())
+            await monitor.finishRecovery(!interrupt, checks:interrupt ? 5:6)
+            let recovered = await monitor.stillFocused()
+            precondition(recovered == !interrupt && fixture.withLock{$0.checks == (interrupt ? 5:6)})
+            monitor.stop()
+            guard case .terminated = pulse.yield(()) else { fatalError("stale signal accepted") }
+            precondition(fixture.withLock{$0.checks == (interrupt ? 5:6)})
+        }
+        print("PASS late focus notification, bounded idle poll count, cancellation and stale events")
+        valid = true
         fixture.withLock { $0 = Input(missing:6) }
         let cold = FocusRecovery(extended:true,valid:{valid},prepare:{})
         precondition(cold.delays == [20, 40, 80, 100, 160, 250, 300, 350, 400, 400, 400, 350])
@@ -259,7 +347,13 @@ extension CorrectionMonitor {
                 monitor.stop()
                 return
             }
-            set(base + (key == "notOurText" ? changed : old),end)
+            if key == "direct" {
+                guard let target = monitor.direct else { fatalError("direct insertion unavailable") }
+                precondition(target.write(old) && !target.write(old))
+                precondition(fixture.withLock { $0.value == base + old && $0.generation == 17 })
+            } else {
+                set(base + (key == "notOurText" ? changed : old),end)
+            }
             monitor.pasted(old,restore:key == "restore")
             let observes = !["disabled","secure","notOurText"].contains(key)
             if observes { await monitor.awaitSample(\.anchored) }
@@ -287,8 +381,9 @@ extension CorrectionMonitor {
             precondition(events.isEmpty, "Unexpected learning during \(key)")
         }
         for key in ["normal","restore","normal"] {
+            let count = events.count
             await prepare(key)
-            await monitor.finishObservation()
+            await waitForEvent("confirmed correction") { events.count == count + 1 }
             monitor.stop()
         }
         precondition(events == [.counted,.counted,.promoted], "3 distinct edits not promoted")
@@ -298,19 +393,51 @@ extension CorrectionMonitor {
         precondition(VocabStore.load().localHints(learned: [pair]).contains(pair.target))
         precondition(PersonalLexicon.shared.remove(pair))
         precondition(VocabStore.load().applyDirectReplacements(old) == old)
+        events.removeAll()
+        for n in 1...3 {
+            await prepare("direct")
+            await waitForEvent("direct correction") { events.count == n }
+            monitor.stop()
+            precondition(events.count == n && events.last == (n == 3 ? .promoted : .counted))
+            precondition(VocabStore.load().applyDirectReplacements(old) == (n < 3 ? old : changed))
+        }
+        precondition(PersonalLexicon.shared.reload() && PersonalLexicon.shared.active == [pair])
+        precondition(PersonalLexicon.shared.remove(pair))
+        print("PASS direct input leaves board untouched, three distinct corrections, next phrase corrected")
         try "蓝皮 => 手动".write(to:VocabStore.vocabURL,atomically:true,encoding:.utf8)
+        var dictionaryConflict = false
+        monitor.onIssue = { if $0 == .dictionary { dictionaryConflict = true } }
         await prepare("normal")
-        await monitor.finishObservation()
+        await waitForEvent("manual rule took priority") { dictionaryConflict }
         monitor.stop()
         precondition(events.count == 3 && VocabStore.load().applyDirectReplacements(old) == "请换成手动")
         print("PASS synthetic focus, selection, clipboard restore, 3 sessions, promotion, persisted lookup, removal, manual priority and 12 negative scenarios")
     }
 }
 '''
+s += (src.parent / 'tests/LearningConversation.swift').read_text()
+s += (src.parent / 'tests/LearningRecovery.swift').read_text()
 assert 'AXUIElementCopy' not in s and 'NSPasteboard' not in s and 'UserDefaults' not in s
 with tempfile.TemporaryDirectory() as folder:
     p=Path(folder)
-    for name,sample in [('StudyFixture.swift',s),('Product.swift',(src/'Product.swift').read_text()),('Correction.swift',(src/'Correction.swift').read_text())]:
+    for name,sample in [('StudyFixture.swift',s),('Product.swift',(src/'Product.swift').read_text()),('Correction.swift',(src/'Correction.swift').read_text()),('LearningEdits.swift',module('LearningEdits'))]:
         (p/name).write_text(sample.replace('FileManager.default.homeDirectoryForCurrentUser','URL(fileURLWithPath:FileManager.default.currentDirectoryPath)'))
-    subprocess.run(['swiftc','-swift-version','6','-warnings-as-errors','StudyFixture.swift','Correction.swift','Product.swift','-o','fixture'],cwd=p,check=True)
+    subprocess.run(['swiftc','-swift-version','6','-warnings-as-errors','StudyFixture.swift','Correction.swift','LearningEdits.swift','Product.swift','-o','fixture'],cwd=p,check=True)
+    from concurrent.futures import ThreadPoolExecutor
+    import sys
+    def run_case(key):
+        work=p/key
+        work.mkdir()
+        result=subprocess.run([p/'fixture','--recovery',key],cwd=work,timeout=12)
+        return (key,result.returncode)
+    cases="sameSelection latePaste unknown sensitive fastSix inside ime marked end transient unsupported race moved reverted lost newCopy cursor undo barrier append foreign outside".split()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes=list(pool.map(run_case,cases))
+    errors=[name for name,code in outcomes if code != 0]
+    if errors: raise RuntimeError("Recovery failures: " + ", ".join(errors))
+    print('PASS',len(cases),'bounded selection, timing, composition, privacy and commit scenarios')
+    if "--recovery-only" in sys.argv: sys.exit(0)
     subprocess.run(['./fixture'],cwd=p,check=True,timeout=55)
+    other=p/'sequence'
+    other.mkdir()
+    subprocess.run([p/'fixture','--sequence'],cwd=other,check=True,timeout=33)

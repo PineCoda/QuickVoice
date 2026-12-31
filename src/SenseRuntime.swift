@@ -80,7 +80,7 @@ final class SenseRuntime: Sendable {
             && s.st_mode & 0o077 == 0 && url.resolvingSymlinksInPath().path == url.standardizedFileURL.path
     }
 
-    private func valid(_ directory: URL, verify: Bool) -> Bool {
+    private func valid(_ directory: URL, verify: Bool, requireKnown: Bool = false) -> Bool {
         guard helperSize > 0, privateDirectory(directory),
             privateDirectory(directory.appendingPathComponent("Helpers")),
             privateDirectory(directory.appendingPathComponent("Frameworks")),
@@ -96,7 +96,7 @@ final class SenseRuntime: Sendable {
                 continue
             }
             if !verify {
-                if cached != nil { return false }
+                if cached != nil || requireKnown { return false }
                 continue
             }
             let valid = (try? Data(contentsOf: url)).map { Self.sha($0) == hash } == true
@@ -108,6 +108,9 @@ final class SenseRuntime: Sendable {
     }
 
     var available: Bool { bundled || (privateDirectory(base) && valid(root, verify: false)) }
+
+    // Metadata-only UI check. Hashing stays on the background verification path.
+    var pending: Bool { !bundled && available && !valid(root, verify: false, requireKnown: true) }
 
     func verifiedRoot() throws -> URL {
         if bundled { return contents }
@@ -250,6 +253,10 @@ enum SensePack {
                     progress($0 * weight / 100)
                 }
             } catch is CancellationError { throw CancellationError() } catch { throw Failure.runtime }
+        } else if runtime.pending {
+            // A model-only import may be the first use of an existing runtime.
+            // Verify it locally without downloading anything or rejecting valid weights.
+            _ = try? runtime.verifiedRoot()
         }
         try Task.checkCancellation()
         try await model.install(from: file, mirror: mirror, configuration: configuration) {

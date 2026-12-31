@@ -8,6 +8,10 @@ case "${1:-}" in
     --sense) flavor=sense; sh "$DIR/Sense/check.sh" >&2 ;;
     *) echo "Usage: sh src/build.sh [--lite|--basic|--sense]" >&2; exit 2 ;;
 esac
+case "${QV_SENSE_REUSE:-0}:$flavor" in
+    0:*|1:sense) ;;
+    *) echo "QV_SENSE_REUSE=1 is for isolated --sense builds only" >&2; exit 2 ;;
+esac
 cd "$DIR/.."
 mkdir -p build
 out=$(mktemp -d "$PWD/build/$flavor.XXXXXX")
@@ -34,9 +38,9 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.5.22</string>
+  <string>2.5.27</string>
   <key>CFBundleVersion</key>
-  <string>61</string>
+  <string>66</string>
   <key>LSMinimumSystemVersion</key>
   <string>26.0</string>
   <key>LSUIElement</key>
@@ -55,6 +59,7 @@ for file in "$DIR"/*.swift; do
     case "$file" in */make_icon.swift) continue;; esac
     set -- "$@" "$file"
 done
+if [ "${QV_SENSE_REUSE:-0}" = 1 ]; then set -- -D QV_SENSE_REUSE "$@"; fi
 # Keep optimizations geared toward execution speed. Strip only debug and local symbols.
 swiftc -target arm64-apple-macosx26.0 -swift-version 6 -warnings-as-errors -O -whole-module-optimization \
     -Xlinker -dead_strip "$@" -o "$APP/Contents/MacOS/QuickVoice"

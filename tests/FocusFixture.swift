@@ -17,6 +17,10 @@ private struct FieldState: Sendable {
     var ranges = 1
     var pos = 0
     var count: Int? = 0
+    var length = 0
+    var writes = 0
+    var reads = 0
+    var slice = ""
 }
 
 private let attributes = Mutex(FieldState())
@@ -40,6 +44,24 @@ private func hitFixture(_ app: NSString, _ x: Float, _ y: Float, _ hit: inout NS
     return .success
 }
 
+private func namesFixture(_ field: NSString, _ names: inout CFArray?) -> AXError {
+    let mode = attributes.withLock { $0.scenario }
+    if mode == "unknownCapabilities" { return .cannotComplete }
+    var keys = ["AXValue", "AXTextInputMarkedRange", "AXNumberOfCharacters", "AXSelectedTextRange"]
+    if mode != "unlistedSetter" { keys.append("AXSelectedText") }
+    if mode == "document" { keys += ["AXDOMIdentifier", "AXSelectedTextMarkerRange", "AXDOMClassList"] }
+    names = keys as CFArray
+    return .success
+}
+
+private func writeFixture(_ field: NSString, _ key: CFString, _ value: CFString) -> AXError {
+    attributes.withLock {
+        precondition(field == $0.field as NSString && key as String == "AXSelectedText" && value as String == "中🌲")
+        $0.writes += 1
+        return $0.scenario == "setterTimeout" ? .cannotComplete : .success
+    }
+}
+
 private func canSetFixture(_ element: NSString, _ key: CFString, _ result: inout DarwinBoolean) -> AXError {
     let state = attributes.withLock { $0 }
     if state.scenario.hasPrefix("web") || state.scenario.hasPrefix("terminal") {
@@ -51,21 +73,23 @@ private func canSetFixture(_ element: NSString, _ key: CFString, _ result: inout
         }
         return .success
     }
+    if key as String == "AXSelectedText" && state.scenario == "unsupported" { return .attributeUnsupported }
+    if key as String == "AXSelectedText" && state.scenario == "slowSetter" { return .cannotComplete }
     if key as String == "AXSelectedText" && state.scenario == "noReplacement" { return .attributeUnsupported }
     if key as String == "AXValue" || state.scenario == "selectableOnly" && key as String == "AXSelectedText" {
-        result = DarwinBoolean(!["selectableOnly", "noReplacement"].contains(state.scenario))
+        result = DarwinBoolean(!["selectableOnly", "noReplacement", "selectionWritable"].contains(state.scenario))
         return .success
     }
     if key as String == "AXSelectedTextRange", state.scenario == "textOnly" { return .attributeUnsupported }
     precondition(
-        key as String == "AXSelectedTextRange" || state.scenario == "textOnly" && key as String == "AXSelectedText")
+        key as String == "AXSelectedTextRange" || key as String == "AXSelectedText")
     result = DarwinBoolean(state.writable)
     return state.busy ? .cannotComplete : .success
 }
 
 private func readFixture(_ element: NSString, _ key: CFString, _ value: inout CFTypeRef?) -> AXError {
     let state = attributes.withLock { $0 }
-    var range = CFRange(location: state.pos, length: 0)
+    var range = CFRange(location: state.pos, length: state.length)
     if element == "container" && ["nestedSearch", "windowSearch"].contains(state.scenario) && key as String == "AXRole"
     {
         value = "AXButton" as NSString
@@ -86,6 +110,7 @@ private func readFixture(_ element: NSString, _ key: CFString, _ value: inout CF
         if value != nil { return .success }
     }
     switch key as String {
+    case "AXTextInputMarkedRange": return .attributeUnsupported
     case "AXFocusedApplication": return .noValue
     case "AXFrontmost": value = state.front as NSNumber
     case "AXFocusedWindow":
@@ -131,6 +156,10 @@ private func readFixture(_ element: NSString, _ key: CFString, _ value: inout CF
             value = state.field as NSString
         }
     case "AXRole":
+        if state.negative.hasPrefix("AX") {
+            value = state.negative as NSString
+            return .success
+        }
         if state.terminalChild && element == state.field as NSString {
             value = "AXTextArea" as NSString
             return .success
@@ -180,6 +209,10 @@ private func readFixture(_ element: NSString, _ key: CFString, _ value: inout CF
             ? "other" : state.window) as NSString
     case "AXFocused":
         if state.negative == "notReady" { return .noValue }
+        if state.negative == "focusMoved" && element == "field" {
+            value = false as NSNumber
+            return .success
+        }
         value = (state.negative != "blur" && !["wrapBlur", "alternateBlur"].contains(state.scenario)) as NSNumber
     case "AXSubrole":
         if state.negative == "hidden" {
@@ -205,6 +238,105 @@ private func readFixture(_ element: NSString, _ key: CFString, _ value: inout CF
 @main
 struct FocusFixture {
     static func main() async {
+        await learnableFields()
+        for name in ["windowShell", "cold", "noRole", "alternateAbsent", "timeout", "shellNoChild"] {
+            attributes.withLock { $0 = FieldState(scenario: name) }
+            let probe = InsertedRange(42)
+            let first = await probe.arm()
+            _ = await probe.permitsUnconfirmed()
+            let eligible = await probe.canRecover
+            attributes.withLock { $0 = FieldState(field: "late-editor") }
+            let recovered = await probe.arm()
+            let current = await probe.destination()
+            precondition(!first && eligible && recovered && current.direct?.pid == 42, name)
+        }
+        print("PASS bounded recovery of the first editor after missing focus, shell or timeout")
+        for name in [
+            "ready", "setterTimeout", "unsupported", "slowSetter", "selected", "webReadonly", "terminalPrompt",
+            "blur", "foreign", "hidden", "disabled", "explicitReadOnly", "window", "selection", "changed",
+            "multiple", "replaced", "notReady", "switchBack",
+        ] {
+            attributes.withLock {
+                $0 = FieldState(scenario: name == "disabled" ? "ready" : name, count: 3)
+                if name == "selected" { $0.length = 1 }
+            }
+            let probe = InsertedRange(42, policy: name == "terminalPrompt" ? .terminal : .standard)
+            let pinned = await probe.arm()
+            precondition(pinned, name)
+            attributes.withLock {
+                $0.negative = name
+                if name == "selection" { $0.pos = 1 }
+                if name == "changed" { $0.count = 4 }
+                if name == "multiple" { $0.ranges = 2 }
+                if name == "replaced" { $0.field = "different" }
+            }
+            let target = await probe.destination()
+            if ["ready", "setterTimeout"].contains(name) {
+                guard target.verified, let direct = target.direct else { fatalError(name) }
+                let sent = direct.write("中🌲")
+                precondition(sent == (name == "ready") && !direct.write("中🌲"))
+                precondition(attributes.withLock { $0.writes } == 1)
+            } else {
+                precondition(target.direct == nil && attributes.withLock { $0.writes } == 0, name)
+            }
+        }
+        for mode in ["document", "unknownCapabilities", "unlistedSetter"] {
+            let p = InsertedRange(42)
+            attributes.withLock { $0 = FieldState(scenario: mode) }
+            let pinned = await p.arm()
+            let dest = await p.destination()
+            guard pinned && dest.verified && dest.direct == nil else {
+                print("FAIL advertised replacement cannot guarantee document input", mode)
+                exit(1)
+            }
+        }
+        print("PASS document or indeterminate setter uses safe paste before any write attempt")
+        print("PASS direct insertion needs a verified, editable single caret and never retries a timeout")
+        for checkVerified in [false, true] {
+            let a = InsertedRange(42)
+            attributes.withLock { $0 = FieldState() }
+            let pinned = await a.arm()
+            attributes.withLock { $0 = FieldState(negative: "focusMoved", field: "sibling") }
+            if checkVerified {
+                let d = await a.destination()
+                precondition(!d.verified && d.direct == nil)
+            }
+            let allowed = await a.permitsUnconfirmed()
+            let moved = await a.displaced
+            precondition(pinned && !allowed && moved)
+        }
+        for retry in [false, true] {
+            let partial = InsertedRange(42)
+            attributes.withLock { $0 = FieldState(count: nil) }
+            let incomplete = await partial.arm()
+            attributes.withLock { $0 = FieldState(negative: "focusMoved", field: "sibling") }
+            if retry {
+                _ = await partial.arm()
+                let moved = await partial.displaced
+                guard moved else {
+                    print("FAIL partial editor retargeted during recovery")
+                    exit(1)
+                }
+            }
+            let redirected = await partial.permitsUnconfirmed()
+            guard !incomplete && !redirected else {
+                print("FAIL partial editor authorized sibling")
+                exit(1)
+            }
+        }
+        for reason in ["hidden", "disabled", "explicitReadOnly", "window", "foreign"] {
+            let gap = InsertedRange(42)
+            attributes.withLock { $0 = FieldState(scenario: "windowShell") }
+            let first = await gap.arm()
+            attributes.withLock { $0 = FieldState(negative: reason) }
+            _ = await gap.arm()
+            let event = await gap.permitsUnconfirmed()
+            let canRecover = await gap.canRecover
+            attributes.withLock { $0 = FieldState() }
+            let later = await gap.permitsUnconfirmed()
+            precondition(!first && !event && !later && !canRecover, reason)
+        }
+        print("PASS sibling focus shift and unsafe late editor revoke both input paths")
         var unexpected = [String]()
         // Browser preparation and the standard desktop path share the same gate.
         for extended in [false, true] {
@@ -244,6 +376,12 @@ struct FocusFixture {
         attributes.withLock { $0 = FieldState(terminalChild: true, scenario: "wrapSearch") }
         let terminalSearchAllowed = await terminalSearch.permitsUnconfirmed()
         if terminalSearchAllowed { unexpected.append("late terminal search") }
+        for role in ["AXStaticText", "AXMenuItem", "AXLink", "AXScrollBar", "AXUnknown"] {
+            attributes.withLock { $0 = FieldState(negative: role, scenario: "terminalPrompt") }
+            let cold = InsertedRange(42, policy: .terminal)
+            let permitted = await cold.permitsUnconfirmed()
+            precondition(permitted == (role == "AXUnknown"), role)
+        }
         let terminalGap = InsertedRange(42, policy: .terminal)
         attributes.withLock { $0 = FieldState(scenario: "timeout") }
         let terminalAllowed = await terminalGap.permitsUnconfirmed()
@@ -562,6 +700,20 @@ struct FocusFixture {
             let terminal = InsertedRange(42, policy: .terminal)
             let accepted = await terminal.arm()
             precondition(!accepted, mode)
+            let fallback = await terminal.permitsUnconfirmed()
+            precondition(!fallback, mode)
+            let cold = InsertedRange(42, policy: .terminal)
+            let coldFallback = await cold.permitsUnconfirmed()
+            precondition(!coldFallback, mode)
+        }
+        do {
+            attributes.withLock { $0 = FieldState(scenario: "terminalPrompt") }
+            let prompt = InsertedRange(42, policy: .terminal)
+            let ready = await prompt.arm()
+            precondition(ready)
+            attributes.withLock { $0.writable = false }
+            let late = await prompt.permitsUnconfirmed()
+            precondition(!late)
         }
         for mode in ["blur", "window", "foreign", "disabled", "hidden", "protected"] {
             for after in [false, true] {

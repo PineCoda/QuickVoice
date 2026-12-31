@@ -7,14 +7,15 @@ def build(folder):
     source = closed_client() + "\n" + (TESTS/"Routes.swift").read_text()
     (folder/"main.swift").write_text((TESTS/"ExtensionFixture.swift").read_text() + "\n" + source)
     files=["main.swift"]
-    for name in ["Correction","Product","LiveSpeech","SpeechPass","SenseModel","ModelTransfer","SenseRuntime","SenseWorker","RecognitionRoute"]:
+    for name in ["Correction","Product","LiveSpeech","SpeechPass","SenseModel","ModelTransfer","SenseRuntime","SenseWorker","SenseFrames","SenseReuse","RecognitionRoute"]:
         text=module(name)
         if name=="SenseWorker":
             assert text.count("Bundle.main.bundleURL")==1
             text=text.replace("Bundle.main.bundleURL", "URL(fileURLWithPath:CommandLine.arguments[1])")
         (folder/(name+".swift")).write_text(text)
         files.append(name+".swift")
-    subprocess.run(["swiftc","-swift-version","6","-warnings-as-errors",*files,"-o","routes"],cwd=folder,check=True)
+    flags = ["-D", "QV_SENSE_REUSE"] if "--reuse" in sys.argv else []
+    subprocess.run(["swiftc","-swift-version","6","-warnings-as-errors",*flags,*files,"-o","routes"],cwd=folder,check=True)
 
 def exercise(folder):
     app=Path(os.environ.get("QV_TEST_APP", str(folder / "Empty.app")))

@@ -94,7 +94,7 @@ extension AppDelegate {
                     radio("按一下右 Option 开始，再按一下结束", on: optionToggleEnabled, tag: 1, #selector(pickTapMode(_:))),
                     radio(holdHint, on: !optionToggleEnabled, tag: 0, #selector(pickTapMode(_:))),
                     bind,
-                    note(optionToggleEnabled ? "按 Esc 取消。满 5 分钟自动转写。" : "松开按键后，会立即转成文字。"),
+                    note(optionToggleEnabled ? "满 5 分钟自动转写，中断需确认。Esc 取消。" : "松开按键后，会立即转成文字。"),
                 ]
             ))
         rows.append(
@@ -110,7 +110,7 @@ extension AppDelegate {
             rows.append(("本机引擎", [label("苹果自带"), note("如需 SenseVoice，请构建含增强引擎的版本。")]))
         } else if modelPending && !modelBusy {
             verifyPendingModel()
-            rows.append(("本机引擎", [label("正在校验增强模型…")]))
+            rows.append(("本机引擎", [label("正在校验增强包…")]))
         } else if sensePresent {
             rows.append(("让本机更准", [label(localChoice == .apple ? "增强包已装好。当前指定使用苹果自带。" : "增强包已装好，选择「仅本机」即可使用。")]))
         } else if modelBusy {
@@ -192,7 +192,7 @@ extension AppDelegate {
             (
                 "常用词",
                 [
-                    vocabularyButton(),
+                    hstack([vocabularyButton(), settingsButton("手动学习…", #selector(openManualLearning))]),
                     note("易错词 => 正确词，对所有识别方式有效。"),
                     note("只写一个词，仅苹果自带识别参考，取前 24 个。"),
                     note("词库仅在本机使用，不附加到联网请求。"),
@@ -203,9 +203,14 @@ extension AppDelegate {
                 "自动学习",
                 [
                     check("记住我常改的字", on: learning.enabled, .learning),
-                    note("重复 3 次可学习，单字同音修改除外。仅在本机处理。"),
+                    note("出字后 24 秒内在原框订正，稍等 2 秒。同一改法累计 3 处就学会。"),
+                    note("同处只计一次。仅本机学习，单字同音不学，易混词按语境替换。"),
                 ]
             ))
+        if learning.enabled {
+            let progress = PersonalLexicon.shared.progress.message
+            rows.append(("学习进度", [label(progress.isEmpty ? "暂无待学词" : progress)]))
+        }
         let terms = PersonalLexicon.shared.active
         if terms.isEmpty {
             rows.append(("已经学会", [label("还没有")]))
@@ -213,14 +218,15 @@ extension AppDelegate {
             let list = NSPopUpButton()
             list.addItem(withTitle: "共 \(terms.count) 条 · 选一条删除…")
             for pair in terms.reversed() {
-                list.addItem(withTitle: "\(pair.source) → \(pair.target)")
+                let hint = pair.context == nil ? "" : "（按语境）"
+                list.addItem(withTitle: "\(pair.source) → \(pair.target)\(hint)")
                 list.lastItem?.representedObject = [pair.source, pair.target]
             }
             list.target = self
             list.action = #selector(pickLearnedToRemove(_:))
             rows.append(("已经学会", [list, note("关掉自动学习后，已学会的仍然有效。")]))
         }
-        if let learnEvent { rows.append(("", [note(learnEvent)])) }
+        if let learnEvent { rows.append(("最近一次", [note(learnEvent)])) }
         return rows
     }
 
@@ -337,7 +343,7 @@ extension AppDelegate {
         guard let item = sender.selectedItem, item.representedObject is [String] else { return }
         let box = NSAlert()
         box.messageText = "删除「\(item.title)」？"
-        box.informativeText = "删除后不再自动替换。想让它重新学会，需要再改 3 次。"
+        box.informativeText = "删除后不再自动替换。重新订正 3 处可以再学会。"
         box.addButton(withTitle: "删除")
         box.addButton(withTitle: "取消")
         if box.runModal() == .alertFirstButtonReturn { removeLearned(item) }
